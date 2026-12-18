@@ -1,0 +1,575 @@
+
+"""
+PREMIUM TRADING SIGNALS
+Analisi tecnica automatizzata e notifiche Telegram.
+Mercati: QQQ (proxy US Tech 100) e GLD (proxy Gold).
+Esecuzione: esclusivamente manuale su ActivTrades.
+Nessun ordine viene mai inviato dal bot.
+"""
+
+import os
+import json
+import logging
+from pathlib import Path
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+import requests
+import pandas as pd
+
+# =========================
+# CONFIGURAZIONE
+# =========================
+
+ALPACA_URL = "https://data.alpaca.markets/v2/stocks"
+TELEGRAM_URL = "https://api.telegram.org"
+
+ET = ZoneInfo("America/New_York")
+
+MIN_SCORE = 85
+COOLDOWN_MINUTES = 60
+STATE_FILE = Path("state.json")
+
+ASSETS = {
+    "QQQ": "🇺🇸 US TECH 100 / NASDAQ",
+    "GLD": "🥇 GOLD / ORO"
+}
+
+TIMEOUT = 20
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s"
+)
+
+log = logging.getLogger("PremiumSignals")
+
+
+# =========================
+# CREDENZIALI
+# =========================
+
+def get_secret(name):
+    value = os.getenv(name, "").strip()
+
+    if not value:
+        raise RuntimeError(f"Credenziale mancante: {name}")
+
+    return value
+
+
+def alpaca_headers():
+    return {
+        "APCA-API-KEY-ID": get_secret("ALPACA_API_KEY"),
+        "APCA-API-SECRET-KEY": get_secret("ALPACA_SECRET_KEY")
+    }
+
+
+# =========================
+# TELEGRAM
+# =========================
+
+def send_telegram(message):
+
+    token = get_secret("TELEGRAM_BOT_TOKEN")
+    chat_id = get_secret("TELEGRAM_CHAT_ID")
+
+    response = requests.post(
+        f"{TELEGRAM_URL}/bot{token}/sendMessage",
+        json={
+            "chat_id": chat_id,
+            "text": message,
+            "parse_mode": "HTML",
+            "disable_notification": True,
+            "disable_web_page_preview": True
+        },
+        timeout=TIMEOUT
+    )
+
+    response.raise_for_status()
+
+    if not response.json().get("ok"):
+        raise RuntimeError("Errore invio Telegram")
+
+
+# =========================
+# ORARI DI MERCATO
+# =========================
+
+def market_is_open():
+
+    now = datetime.now(timezone.utc).astimezone(ET)
+
+    if now.weekday() >= 5:
+        return False
+
+    minutes = now.hour * 60 + now.minute
+
+    return 575 <= minutes <= 955
+
+
+# =========================
+# DATI ALPACA
+# =========================
+
+def get_bars(symbol, timeframe, limit):
+
+    response = requests.get(
+        f"{ALPACA_URL}/{symbol}/bars",
+        headers=alpaca_headers(),
+        params={
+            "timeframe": timeframe,
+            "limit": limit,
+            "feed": "iex",
+            "adjustment": "raw",
+            "sort": "asc"
+        },
+        timeout=TIMEOUT
+    )
+
+    response.raise_for_status()
+
+    rows = response.json().get("bars", [])
+
+    if len(rows) < 60:
+        raise RuntimeError(
+            f"Dati insufficienti per {symbol}: {timeframe}"
+        )
+
+    df = pd.DataFrame(rows)
+
+    df["timestamp"] = pd.to_datetime(
+        df["t"], utc=True
+    )
+
+    df = df.rename(columns={
+        "o": "open",
+        "h": "high",
+        "l": "low",
+        "c": "close",
+        "v": "volume"
+    })
+
+    for col in ["open", "high", "low", "close", "volume"]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    return (
+        df.dropna(subset=["open", "high", "low", "close"])
+        .sort_values("timestamp")
+        .reset_index(drop=True)
+    )
+
+
+# =========================
+# INDICATORI TECNICI
+# =========================
+
+def indicators(df):
+
+    df = df.copy()
+
+    close = df["close"]
+    high = df["high"]
+    low = df["low"]
+
+    # Medie mobili esponenziali
+    df["ema20"] = close.ewm(span=20, adjust=False).mean()
+    df["ema50"] = close.ewm(span=50, adjust=False).mean()
+    df["ema200"] = close.ewm(span=200, adjust=False).mean()
+
+    # RSI 14
+    delta = close.diff()
+
+    gain = delta.clip(lower=0).ewm(
+        alpha=1 / 14, adjust=False
+    ).mean()
+
+    loss = (-delta.clip(upper=0)).ewm(
+        alpha=1 / 14, adjust=False
+    ).mean()
+
+    rs = gain / loss.replace(0, float("nan"))
+
+    df["rsi"] = (
+        100 - 100 / (1 + rs)
+    ).fillna(50)
+
+    # ATR 14
+    previous = close.shift(1)
+
+    tr = pd.concat([
+        high - low,
+        (high - previous).abs(),
+        (low - previous).abs()
+    ], axis=1).max(axis=1)
+
+    df["atr"] = tr.ewm(
+        alpha=1 / 14, adjust=False
+    ).mean()
+
+    # MACD
+    macd = (
+        close.ewm(span=12, adjust=False).mean()
+        - close.ewm(span=26, adjust=False).mean()
+    )
+
+    df["macd"] = macd
+
+    df["macd_signal"] = macd.ewm(
+        span=9, adjust=False
+    ).mean()
+
+    df["macd_hist"] = (
+        df["macd"] - df["macd_signal"]
+    )
+
+    # Volume
+    df["volume_avg"] = df["volume"].rolling(20).mean()
+
+    df["volume_ratio"] = (
+        df["volume"] / df["volume_avg"].replace(
+            0, float("nan")
+        )
+    )
+
+    # Struttura delle ultime 20 candele
+    df["resistance"] = (
+        high.shift(1).rolling(20).max()
+    )
+
+    df["support"] = (
+        low.shift(1).rolling(20).min()
+    )
+
+    return df
+
+
+# =========================
+# ULTIMA CANDELA COMPLETATA
+# =========================
+
+def completed_bar(df, minutes):
+
+    now = datetime.now(timezone.utc).replace(
+        second=0, microsecond=0
+    )
+
+    cutoff = now - timedelta(
+        minutes=now.minute % minutes
+    )
+
+    valid = df[
+        df["timestamp"] < pd.Timestamp(cutoff)
+    ]
+
+    if valid.empty:
+        raise RuntimeError("Candela completata non disponibile")
+
+    return valid.iloc[-1]
+
+
+# =========================
+# ANALISI MULTI-TIMEFRAME
+# =========================
+
+def analyze(symbol):
+
+    data_5m = indicators(
+        get_bars(symbol, "5Min", 400)
+    )
+
+    data_1h = indicators(
+        get_bars(symbol, "1Hour", 250)
+    )
+
+    data_1d = indicators(
+        get_bars(symbol, "1Day", 250)
+    )
+
+    b5 = completed_bar(data_5m, 5)
+    b1h = completed_bar(data_1h, 60)
+
+    # Evita di usare la candela giornaliera ancora in formazione.
+    b1d = data_1d.iloc[-2]
+
+    age = datetime.now(timezone.utc) - b5["timestamp"].to_pydatetime()
+
+    if age > timedelta(minutes=25):
+        raise RuntimeError("Dati di mercato troppo vecchi")
+
+    # TREND LONG
+    long_trend = (
+        b1d["close"] > b1d["ema20"] > b1d["ema50"]
+        and b1h["close"] > b1h["ema20"] > b1h["ema50"]
+        and b5["close"] > b5["ema20"] > b5["ema50"]
+    )
+
+    # TREND SHORT
+    short_trend = (
+        b1d["close"] < b1d["ema20"] < b1d["ema50"]
+        and b1h["close"] < b1h["ema20"] < b1h["ema50"]
+        and b5["close"] < b5["ema20"] < b5["ema50"]
+    )
+
+    if not long_trend and not short_trend:
+        return None
+
+    side = "LONG" if long_trend else "SHORT"
+
+    bullish = b5["close"] > b5["open"]
+    bearish = b5["close"] < b5["open"]
+
+    candle_ok = bullish if side == "LONG" else bearish
+
+    # Conferma MACD
+    macd_ok = (
+        b5["macd"] > b5["macd_signal"]
+        and b5["macd_hist"] > 0
+        if side == "LONG"
+        else
+        b5["macd"] < b5["macd_signal"]
+        and b5["macd_hist"] < 0
+    )
+
+    # RSI in zona coerente con il trend
+    rsi_ok = (
+        52 <= b5["rsi"] <= 68
+        if side == "LONG"
+        else 32 <= b5["rsi"] <= 48
+    )
+
+    # Volume superiore alla media
+    volume_ok = (
+        pd.notna(b5["volume_ratio"])
+        and b5["volume_ratio"] >= 1.05
+    )
+
+    price = float(b5["close"])
+    atr = float(b5["atr"])
+
+    if atr <= 0 or price <= 0:
+        return None
+
+    # Struttura: breakout o pullback
+    if side == "LONG":
+
+        breakout = price > float(b5["resistance"])
+
+        pullback = (
+            abs(price - float(b5["ema20"])) <= 0.35 * atr
+            and bullish
+            and price > b5["ema20"]
+        )
+
+    else:
+
+        breakout = price < float(b5["support"])
+
+        pullback = (
+            abs(price - float(b5["ema20"])) <= 0.35 * atr
+            and bearish
+            and price < b5["ema20"]
+        )
+
+    structure_ok = breakout or pullback
+
+    # =========================
+    # SCORE 0-100
+    # =========================
+
+    score = 30
+
+    score += 20 if macd_ok else 0
+    score += 20 if structure_ok else 0
+    score += 10 if volume_ok else 0
+    score += 10 if rsi_ok else 0
+    score += 10 if candle_ok else 0
+
+    # Conferme obbligatorie
+    if not macd_ok or not structure_ok:
+        return None
+
+    if score < MIN_SCORE:
+        return None
+
+    # =========================
+    # ENTRY / STOP / TARGET
+    # =========================
+
+    risk = 1.5 * atr
+
+    if side == "LONG":
+
+        stop = price - risk
+
+        targets = [
+            price + risk * 1.5,
+            price + risk * 2.5,
+            price + risk * 3.5
+        ]
+
+    else:
+
+        stop = price + risk
+
+        targets = [
+            price - risk * 1.5,
+            price - risk * 2.5,
+            price - risk * 3.5
+        ]
+
+    return {
+        "symbol": symbol,
+        "side": side,
+        "score": int(score),
+        "entry": price,
+        "stop": stop,
+        "targets": targets,
+        "rsi": float(b5["rsi"]),
+        "atr": atr,
+        "volume": float(b5["volume_ratio"]),
+        "structure": (
+            "Breakout 20 barre"
+            if breakout else "Pullback EMA20"
+        ),
+        "time": b5["timestamp"].isoformat()
+    }
+
+
+# =========================
+# MEMORIA SEGNALI
+# =========================
+
+def load_state():
+
+    try:
+        return json.loads(
+            STATE_FILE.read_text(encoding="utf-8")
+        )
+
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def save_state(state):
+
+    STATE_FILE.write_text(
+        json.dumps(state, indent=2),
+        encoding="utf-8"
+    )
+
+
+def is_duplicate(signal, state):
+
+    previous = state.get(signal["symbol"], {})
+
+    if previous.get("side") != signal["side"]:
+        return False
+
+    try:
+
+        last = datetime.fromisoformat(
+            previous["sent_at"]
+        )
+
+        return (
+            datetime.now(timezone.utc) - last
+            < timedelta(minutes=COOLDOWN_MINUTES)
+        )
+
+    except (KeyError, ValueError, TypeError):
+        return False
+
+
+# =========================
+# MESSAGGIO TELEGRAM
+# =========================
+
+def format_price(value):
+    return f"{value:,.2f}"
+
+
+def build_message(s):
+
+    icon = "🟢" if s["side"] == "LONG" else "🔴"
+
+    t1, t2, t3 = s["targets"]
+
+    return (
+        f"<b>🔔 PREMIUM SETUP — {s['score']}/100</b>\n\n"
+        f"{ASSETS[s['symbol']]}\n"
+        f"{icon} <b>{s['side']}</b>\n"
+        f"⏱ Operativo 5m | Conferme 1H + 1D\n\n"
+        f"📍 Entry: <code>{format_price(s['entry'])}</code>\n"
+        f"🛑 Stop Loss: <code>{format_price(s['stop'])}</code>\n\n"
+        f"🎯 TP1: <code>{format_price(t1)}</code> (1.5R)\n"
+        f"🎯 TP2: <code>{format_price(t2)}</code> (2.5R)\n"
+        f"🎯 TP3: <code>{format_price(t3)}</code> (3.5R)\n\n"
+        f"📊 RSI: {s['rsi']:.1f}\n"
+        f"📈 Volume: {s['volume']:.2f}x media\n"
+        f"🧩 Struttura: {s['structure']}\n"
+        f"📐 ATR: {format_price(s['atr'])}\n"
+        f"🕒 Candela: {s['time']}\n\n"
+        f"<i>Segnale tecnico rule-based, non probabilità di profitto. "
+        f"QQQ e GLD non replicano esattamente i CFD ActivTrades. "
+        f"Verifica quotazione, spread e livelli sul broker. "
+        f"Nessun ordine viene eseguito automaticamente.</i>"
+    )
+
+
+# =========================
+# ESECUZIONE PRINCIPALE
+# =========================
+
+def main():
+
+    for key in [
+        "ALPACA_API_KEY",
+        "ALPACA_SECRET_KEY",
+        "TELEGRAM_BOT_TOKEN",
+        "TELEGRAM_CHAT_ID"
+    ]:
+        get_secret(key)
+
+    if not market_is_open():
+        log.info("Mercato USA chiuso: nessuna analisi.")
+        return
+
+    state = load_state()
+
+    for symbol in ASSETS:
+
+        try:
+
+            signal = analyze(symbol)
+
+            if signal is None:
+                log.info("%s: nessun setup valido.", symbol)
+                continue
+
+            if is_duplicate(signal, state):
+                log.info("%s: segnale già notificato.", symbol)
+                continue
+
+            send_telegram(build_message(signal))
+
+            state[symbol] = {
+                "side": signal["side"],
+                "sent_at": datetime.now(timezone.utc).isoformat(),
+                "bar_time": signal["time"]
+            }
+
+            save_state(state)
+
+            log.info(
+                "%s: segnale inviato, score %s",
+                symbol,
+                signal["score"]
+            )
+
+        except Exception:
+            log.exception("Errore durante l'analisi di %s", symbol)
+
+
+if __name__ == "__main__":
+    main()
