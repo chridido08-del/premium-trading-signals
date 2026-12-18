@@ -310,14 +310,13 @@ def analyze(symbol):
         and b1h["close"] < b1h["ema20"] < b1h["ema50"]
         and b5["close"] < b5["ema20"] < b5["ema50"]
     )
-
     if not long_trend and not short_trend:
-    return {
-        "score": 0,
-        "side": "NEUTRAL",
-        "signal": None,
-        "status": "Trend non allineato"
-    }
+        return {
+            "score": 0,
+            "side": "NEUTRAL",
+            "signal": None,
+            "status": "Trend non allineato"
+        }
 
     side = "LONG" if long_trend else "SHORT"
 
