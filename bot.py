@@ -312,7 +312,12 @@ def analyze(symbol):
     )
 
     if not long_trend and not short_trend:
-        return None
+    return {
+        "score": 0,
+        "side": "NEUTRAL",
+        "signal": None,
+        "status": "Trend non allineato"
+    }
 
     side = "LONG" if long_trend else "SHORT"
 
@@ -385,13 +390,22 @@ def analyze(symbol):
     score += 10 if rsi_ok else 0
     score += 10 if candle_ok else 0
 
-    # Conferme obbligatorie
-    if not macd_ok or not structure_ok:
-        return None
+  # Conferme obbligatorie e soglia minima
+if not macd_ok or not structure_ok:
+    return {
+        "score": int(score),
+        "side": side,
+        "signal": None,
+        "status": "Conferme obbligatorie assenti"
+    }
 
-    if score < MIN_SCORE:
-        return None
-
+if score < MIN_SCORE:
+    return {
+        "score": int(score),
+        "side": side,
+        "signal": None,
+        "status": "Sotto soglia 85"
+    }
     # =========================
     # ENTRY / STOP / TARGET
     # =========================
@@ -418,22 +432,29 @@ def analyze(symbol):
             price - risk * 3.5
         ]
 
-    return {
-        "symbol": symbol,
-        "side": side,
-        "score": int(score),
-        "entry": price,
-        "stop": stop,
-        "targets": targets,
-        "rsi": float(b5["rsi"]),
-        "atr": atr,
-        "volume": float(b5["volume_ratio"]),
-        "structure": (
-            "Breakout 20 barre"
-            if breakout else "Pullback EMA20"
-        ),
-        "time": b5["timestamp"].isoformat()
-    }
+    signal = {
+    "symbol": symbol,
+    "side": side,
+    "score": int(score),
+    "entry": price,
+    "stop": stop,
+    "targets": targets,
+    "rsi": float(b5["rsi"]),
+    "atr": atr,
+    "volume": float(b5["volume_ratio"]),
+    "structure": (
+        "Breakout 20 barre"
+        if breakout else "Pullback EMA20"
+    ),
+    "time": b5["timestamp"].isoformat()
+}
+
+return {
+    "score": int(score),
+    "side": side,
+    "signal": signal,
+    "status": "Setup valido"
+}
 
 
 # =========================
@@ -521,6 +542,59 @@ def build_message(s):
 # ESECUZIONE PRINCIPALE
 # =========================
 
+
+def build_summary(results, market_open):
+
+    now = datetime.now(timezone.utc).astimezone(ET)
+
+    lines = [
+        "<b>📊 PREMIUM TRADING — RIEPILOGO</b>",
+        f"🕒 {now.strftime('%d/%m/%Y %H:%M')} New York",
+        ""
+    ]
+
+    if not market_open:
+        lines.append("🌙 Mercato USA chiuso: punteggi non aggiornati.")
+    else:
+        for symbol, label in ASSETS.items():
+
+            result = results.get(symbol)
+
+            if result is None:
+                lines.append(f"<b>{label}</b>: N/D — analisi non disponibile")
+                lines.append("")
+                continue
+
+            score = result.get("score")
+            side = result.get("side", "N/D")
+            status = result.get("status", "N/D")
+
+            score_text = "N/D" if score is None else f"{score}/100"
+
+            direction = {
+                "LONG": "🟢 LONG",
+                "SHORT": "🔴 SHORT",
+                "NEUTRAL": "⚪ NEUTRO"
+            }.get(side, side)
+
+            lines.append(f"<b>{label}</b>")
+            lines.append(f"Score: <b>{score_text}</b> | {direction}")
+            lines.append(f"Stato: {status}")
+            lines.append("")
+
+    lines.append(
+        "<i>Score tecnico rule-based, non probabilità di profitto. "
+        "QQQ e GLD sono ETF proxy e non replicano esattamente i CFD ActivTrades. "
+        "Verifica sempre prezzi e spread sul broker. Nessun ordine automatico.</i>"
+    )
+
+    return "\n".join(lines)
+
+
+# =========================
+# ESECUZIONE PRINCIPALE
+# =========================
+
 def main():
 
     for key in [
@@ -531,44 +605,71 @@ def main():
     ]:
         get_secret(key)
 
-    if not market_is_open():
-        log.info("Mercato USA chiuso: nessuna analisi.")
-        return
-
+    market_open = market_is_open()
+    results = {}
     state = load_state()
 
-    for symbol in ASSETS:
+    if market_open:
 
-        try:
+        for symbol in ASSETS:
 
-            signal = analyze(symbol)
+            try:
+                analysis = analyze(symbol)
+                results[symbol] = analysis
 
-            if signal is None:
-                log.info("%s: nessun setup valido.", symbol)
-                continue
+                signal = analysis.get("signal")
 
-            if is_duplicate(signal, state):
-                log.info("%s: segnale già notificato.", symbol)
-                continue
+                if signal is None:
+                    log.info(
+                        "%s: score %s/100 — %s",
+                        symbol,
+                        analysis.get("score", "N/D"),
+                        analysis.get("status", "Nessun setup")
+                    )
+                    continue
 
-            send_telegram(build_message(signal))
+                if is_duplicate(signal, state):
+                    results[symbol]["status"] = (
+                        "Segnale già notificato (cooldown)"
+                    )
+                    log.info("%s: segnale già notificato.", symbol)
+                    continue
 
-            state[symbol] = {
-                "side": signal["side"],
-                "sent_at": datetime.now(timezone.utc).isoformat(),
-                "bar_time": signal["time"]
-            }
+                send_telegram(build_message(signal))
 
-            save_state(state)
+                state[symbol] = {
+                    "side": signal["side"],
+                    "sent_at": datetime.now(timezone.utc).isoformat(),
+                    "bar_time": signal["time"]
+                }
 
-            log.info(
-                "%s: segnale inviato, score %s",
-                symbol,
-                signal["score"]
-            )
+                save_state(state)
 
-        except Exception:
-            log.exception("Errore durante l'analisi di %s", symbol)
+                log.info(
+                    "%s: segnale inviato, score %s",
+                    symbol,
+                    signal["score"]
+                )
+
+            except Exception:
+                log.exception("Errore durante l'analisi di %s", symbol)
+
+                results[symbol] = {
+                    "score": None,
+                    "side": "N/D",
+                    "signal": None,
+                    "status": "Errore dati/analisi"
+                }
+
+    else:
+        log.info("Mercato USA chiuso: nessuna analisi.")
+
+    try:
+        send_telegram(build_summary(results, market_open))
+        log.info("Riepilogo Telegram inviato.")
+
+    except Exception:
+        log.exception("Errore durante l'invio del riepilogo Telegram")
 
 
 if __name__ == "__main__":
