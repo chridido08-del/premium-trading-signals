@@ -28,7 +28,7 @@ SISTEMA OPERATIVO:
 - Anti-duplicazione persistente
 - Controllo freschezza dei dati
 
-STRATEGIA ORIGINALE MANTENUTA:
+STRATEGIA:
 - Trend D1 / H1 / M5
 - EMA 20 / EMA 50 / EMA 200
 - RSI 14
@@ -37,7 +37,7 @@ STRATEGIA ORIGINALE MANTENUTA:
 - Volume relativo
 - Breakout 20 barre
 - Pullback EMA20
-- Score minimo 85/100
+- Score minimo 82/100
 - Stop Loss 1.5 ATR
 - Target 1.5R / 2.5R / 3.5R
 
@@ -62,7 +62,7 @@ from datetime import datetime, timedelta, timezone
 DATA_URL = "https://biquote.io/api"
 TELEGRAM_URL = "https://api.telegram.org"
 
-MIN_SCORE = 85
+MIN_SCORE = 82
 
 STATE_FILE = Path("state.json")
 
@@ -683,18 +683,18 @@ def analyze(symbol):
         )
     )
 
-    # RSI
+    # RSI - FILTRI LEGGERMENTE PIÙ FLESSIBILI
     rsi_ok = (
-        52 <= b5["rsi"] <= 68
+        50 <= b5["rsi"] <= 70
         if side == "LONG"
         else
-        32 <= b5["rsi"] <= 48
+        30 <= b5["rsi"] <= 50
     )
 
-    # Volume relativo
+    # Volume relativo - SOGLIA LEGGERMENTE RIDOTTA
     volume_ok = (
         pd.notna(b5["volume_ratio"])
-        and b5["volume_ratio"] >= 1.05
+        and b5["volume_ratio"] >= 1.00
     )
 
     price = float(b5["close"])
@@ -770,7 +770,7 @@ def analyze(symbol):
         return no_signal(
             score,
             side,
-            "Sotto soglia 85",
+            f"Sotto soglia {MIN_SCORE}",
         )
 
     # ========================================================
