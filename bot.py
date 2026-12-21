@@ -1,47 +1,39 @@
 
 """
 ============================================================
-PREMIUM TRADING SIGNALS — PROFESSIONAL SIGNAL ALERT BOT
+PREMIUM TRADING SIGNALS V4
+ADAPTIVE MULTI-FACTOR SIGNAL ENGINE
 ============================================================
 
-STRUMENTI:
-- XAUUSD  -> GOLD / ORO
-- USTEC   -> US TECH 100 / NASDAQ
+ASSETS:
+- XAUUSD
+- USTEC
 
-PIATTAFORMA:
-- ActivTrades MT5
-- TradingView per verifica grafica
-
-DATA PROVIDER:
+DATA:
 - Biquote API
 
-MODALITA':
-- SOLO ANALISI E NOTIFICHE TELEGRAM
-- NESSUN ORDINE AUTOMATICO
-- NESSUNA GESTIONE AUTOMATICA DEL CAPITALE
+EXECUTION:
+- Manual execution on ActivTrades MT5
+- No automatic orders
 
-SISTEMA OPERATIVO:
-- Scansione interna ogni 60 secondi
-- Sessione di scansione di 210 secondi
-- Avvio programmato GitHub Actions ogni 5 minuti
-- Notifica solo di nuovi setup validi
-- Anti-duplicazione persistente
-- Controllo freschezza dei dati
-
-STRATEGIA:
-- Trend principale H1 + conferma M5
-- D1 come contesto aggiuntivo
-- EMA 20 / EMA 50 / EMA 200
+ANALYSIS:
+- H1 market regime
+- M5 entry timing
+- EMA 20 / 50 / 200
 - RSI 14
 - MACD 12 / 26 / 9
 - ATR 14
-- Volume relativo
-- Breakout 20 barre
-- Pullback EMA20
-- Score minimo 80/100
-- Stop Loss 1.5 ATR
-- Target 1.5R / 2.5R / 3.5R
-
+- ADX 14
+- Directional momentum
+- Candle structure
+- Breakout detection
+- Pullback detection
+- EMA reclaim
+- Relative tick volume
+- Adaptive stop loss
+- Dynamic reward/risk targets
+- Persistent signal state
+- Duplicate prevention
 ============================================================
 """
 
@@ -57,17 +49,17 @@ from datetime import datetime, timedelta, timezone
 
 
 # ============================================================
-# CONFIGURAZIONE GENERALE
+# CONFIGURATION
 # ============================================================
 
 DATA_URL = "https://biquote.io/api"
 TELEGRAM_URL = "https://api.telegram.org"
 
-MIN_SCORE = 80
-
 STATE_FILE = Path("state.json")
 
 TIMEOUT = 20
+
+MIN_SCORE = 72
 
 SCAN_INTERVAL_SECONDS = 60
 RUN_WINDOW_SECONDS = 210
@@ -78,6 +70,17 @@ MAX_H1_AGE_MINUTES = 120
 MAX_D1_AGE_HOURS = 72
 
 MAX_RELATIVE_SPREAD = 0.0015
+
+# Risk parameters
+ATR_STOP_MULTIPLIER = 1.60
+SWING_BUFFER_ATR = 0.20
+MAX_STOP_ATR = 2.80
+
+TP_R_MULTIPLIERS = [1.5, 2.2, 3.0]
+
+# Duplicate control
+SIGNAL_COOLDOWN_MINUTES = 20
+SCORE_IMPROVEMENT_FOR_REENTRY = 8
 
 ASSETS = {
     "XAUUSD": "🥇 GOLD / ORO",
@@ -94,23 +97,23 @@ logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(message)s",
 )
 
-log = logging.getLogger("PremiumSignals")
+log = logging.getLogger("PremiumSignalsV4")
 
 
 # ============================================================
-# SESSIONE HTTP
+# HTTP SESSION
 # ============================================================
 
 SESSION = requests.Session()
 
 SESSION.headers.update({
-    "User-Agent": "PremiumTradingSignals/3.0",
+    "User-Agent": "PremiumTradingSignals/4.0",
     "Accept": "application/json",
 })
 
 
 # ============================================================
-# CREDENZIALI
+# CREDENTIALS
 # ============================================================
 
 def get_secret(name):
@@ -119,7 +122,7 @@ def get_secret(name):
 
     if not value:
         raise RuntimeError(
-            f"Credenziale mancante: {name}"
+            f"Missing credential: {name}"
         )
 
     return value
@@ -137,34 +140,18 @@ def request_json(url, params=None):
         timeout=TIMEOUT,
     )
 
-    if response.status_code == 404:
-        raise RuntimeError(
-            f"Dato non disponibile: {url}"
-        )
-
     if response.status_code == 429:
-        retry_after = response.headers.get(
-            "Retry-After",
-            "60",
-        )
-
         raise RuntimeError(
-            f"Limite API raggiunto. Retry: {retry_after}"
+            "API rate limit reached"
         )
 
     response.raise_for_status()
 
-    try:
-        payload = response.json()
-
-    except ValueError as exc:
-        raise RuntimeError(
-            "Risposta JSON non valida"
-        ) from exc
+    payload = response.json()
 
     if not isinstance(payload, dict):
         raise RuntimeError(
-            "Formato API inatteso"
+            "Unexpected API response"
         )
 
     return payload
@@ -179,10 +166,8 @@ def send_telegram(message):
     token = get_secret("TELEGRAM_BOT_TOKEN")
     chat_id = get_secret("TELEGRAM_CHAT_ID")
 
-    url = f"{TELEGRAM_URL}/bot{token}/sendMessage"
-
     response = SESSION.post(
-        url,
+        f"{TELEGRAM_URL}/bot{token}/sendMessage",
         data={
             "chat_id": chat_id,
             "text": message,
@@ -194,24 +179,18 @@ def send_telegram(message):
 
     response.raise_for_status()
 
-    try:
-        payload = response.json()
+    result = response.json()
 
-    except ValueError as exc:
+    if not result.get("ok"):
         raise RuntimeError(
-            "Risposta Telegram non valida"
-        ) from exc
-
-    if not isinstance(payload, dict) or not payload.get("ok"):
-        raise RuntimeError(
-            f"Invio Telegram non confermato: {payload}"
+            f"Telegram error: {result}"
         )
 
-    return payload
+    return result
 
 
 # ============================================================
-# CONTROLLO TICK
+# TICK DATA
 # ============================================================
 
 def get_tick(symbol):
@@ -221,54 +200,45 @@ def get_tick(symbol):
         params={"allowStale": "false"},
     )
 
-    required = (
+    required = [
         "bid",
         "ask",
         "mid",
         "spread",
         "timestamp",
-    )
-
-    missing = [
-        field for field in required
-        if field not in tick
     ]
 
-    if missing:
-        raise RuntimeError(
-            f"{symbol}: campi tick mancanti: {missing}"
-        )
+    for field in required:
+        if field not in tick:
+            raise RuntimeError(
+                f"{symbol}: missing tick field {field}"
+            )
 
-    stamp = pd.to_datetime(
+    timestamp = pd.to_datetime(
         tick["timestamp"],
         utc=True,
         errors="coerce",
     )
 
-    if pd.isna(stamp):
+    if pd.isna(timestamp):
         raise RuntimeError(
-            f"{symbol}: timestamp non valido"
+            f"{symbol}: invalid tick timestamp"
         )
 
     age = (
         datetime.now(timezone.utc)
-        - stamp.to_pydatetime()
+        - timestamp.to_pydatetime()
     ).total_seconds()
 
     if age < -30 or age > MAX_TICK_AGE_SECONDS:
         raise RuntimeError(
-            f"{symbol}: tick non aggiornato ({age:.0f}s)"
+            f"{symbol}: stale tick"
         )
 
-    bid, ask, mid, spread = map(
-        float,
-        (
-            tick["bid"],
-            tick["ask"],
-            tick["mid"],
-            tick["spread"],
-        ),
-    )
+    bid = float(tick["bid"])
+    ask = float(tick["ask"])
+    mid = float(tick["mid"])
+    spread = float(tick["spread"])
 
     if (
         bid <= 0
@@ -278,26 +248,25 @@ def get_tick(symbol):
         or spread < 0
     ):
         raise RuntimeError(
-            f"{symbol}: quotazione non valida"
+            f"{symbol}: invalid quote"
         )
 
     relative_spread = spread / mid
 
     if relative_spread > MAX_RELATIVE_SPREAD:
         raise RuntimeError(
-            f"{symbol}: spread eccessivo "
-            f"({relative_spread:.5%})"
+            f"{symbol}: spread too high"
         )
 
     tick["_mid"] = mid
     tick["_spread"] = spread
-    tick["_quote_age_seconds"] = age
+    tick["_age"] = age
 
     return tick
 
 
 # ============================================================
-# DOWNLOAD CANDELE
+# CANDLE DATA
 # ============================================================
 
 def get_bars(symbol, interval, limit):
@@ -314,26 +283,25 @@ def get_bars(symbol, interval, limit):
 
     if not isinstance(rows, list) or not rows:
         raise RuntimeError(
-            f"{symbol}: nessuna candela {interval}"
+            f"{symbol}: no {interval} candles"
         )
 
     df = pd.DataFrame(rows)
 
-    required = {
+    required = [
         "openTime",
         "open",
         "high",
         "low",
         "close",
         "isOpen",
-    }
+    ]
 
-    missing = required.difference(df.columns)
-
-    if missing:
-        raise RuntimeError(
-            f"{symbol}: schema incompleto: {sorted(missing)}"
-        )
+    for field in required:
+        if field not in df.columns:
+            raise RuntimeError(
+                f"{symbol}: missing candle field {field}"
+            )
 
     df = df[
         df["isOpen"].astype(bool) == False
@@ -341,7 +309,7 @@ def get_bars(symbol, interval, limit):
 
     if df.empty:
         raise RuntimeError(
-            f"{symbol}: nessuna candela completata"
+            f"{symbol}: no closed candles"
         )
 
     df["timestamp"] = pd.to_datetime(
@@ -350,14 +318,14 @@ def get_bars(symbol, interval, limit):
         errors="coerce",
     )
 
-    for col in (
+    for column in [
         "open",
         "high",
         "low",
         "close",
-    ):
-        df[col] = pd.to_numeric(
-            df[col],
+    ]:
+        df[column] = pd.to_numeric(
+            df[column],
             errors="coerce",
         )
 
@@ -396,18 +364,17 @@ def get_bars(symbol, interval, limit):
 
     if len(df) < 60:
         raise RuntimeError(
-            f"{symbol}: storico insufficiente "
-            f"{interval}: {len(df)} barre"
+            f"{symbol}: insufficient history"
         )
 
     return df
 
 
 # ============================================================
-# INDICATORI TECNICI
+# TECHNICAL INDICATORS
 # ============================================================
 
-def indicators(df):
+def calculate_indicators(df):
 
     df = df.copy()
 
@@ -416,22 +383,14 @@ def indicators(df):
     low = df["low"]
 
     # EMA
-    df["ema20"] = close.ewm(
-        span=20,
-        adjust=False,
-    ).mean()
+    for period in [20, 50, 200]:
 
-    df["ema50"] = close.ewm(
-        span=50,
-        adjust=False,
-    ).mean()
+        df[f"ema{period}"] = close.ewm(
+            span=period,
+            adjust=False,
+        ).mean()
 
-    df["ema200"] = close.ewm(
-        span=200,
-        adjust=False,
-    ).mean()
-
-    # RSI 14
+    # RSI
     delta = close.diff()
 
     gain = delta.clip(
@@ -455,41 +414,41 @@ def indicators(df):
 
     df["rsi"] = (
         100 - 100 / (1 + rs)
-    ).fillna(50)
+    )
 
-    # ATR 14
-    previous = close.shift(1)
+    df["rsi"] = df["rsi"].fillna(50)
 
-    tr = pd.concat(
+    # ATR
+    previous_close = close.shift(1)
+
+    true_range = pd.concat(
         [
             high - low,
-            (high - previous).abs(),
-            (low - previous).abs(),
+            (high - previous_close).abs(),
+            (low - previous_close).abs(),
         ],
         axis=1,
     ).max(axis=1)
 
-    df["atr"] = tr.ewm(
+    df["atr"] = true_range.ewm(
         alpha=1 / 14,
         adjust=False,
     ).mean()
 
-    # MACD 12 / 26 / 9
-    macd = (
-        close.ewm(
-            span=12,
-            adjust=False,
-        ).mean()
-        -
-        close.ewm(
-            span=26,
-            adjust=False,
-        ).mean()
-    )
+    # MACD
+    ema12 = close.ewm(
+        span=12,
+        adjust=False,
+    ).mean()
 
-    df["macd"] = macd
+    ema26 = close.ewm(
+        span=26,
+        adjust=False,
+    ).mean()
 
-    df["macd_signal"] = macd.ewm(
+    df["macd"] = ema12 - ema26
+
+    df["macd_signal"] = df["macd"].ewm(
         span=9,
         adjust=False,
     ).mean()
@@ -498,21 +457,74 @@ def indicators(df):
         df["macd"] - df["macd_signal"]
     )
 
-    # Volume relativo
+    # ADX
+    up_move = high.diff()
+    down_move = -low.diff()
+
+    plus_dm = up_move.where(
+        (up_move > down_move) & (up_move > 0),
+        0.0,
+    )
+
+    minus_dm = down_move.where(
+        (down_move > up_move) & (down_move > 0),
+        0.0,
+    )
+
+    atr_smooth = true_range.ewm(
+        alpha=1 / 14,
+        adjust=False,
+    ).mean()
+
+    plus_di = (
+        100
+        * plus_dm.ewm(
+            alpha=1 / 14,
+            adjust=False,
+        ).mean()
+        / atr_smooth.replace(0, float("nan"))
+    )
+
+    minus_di = (
+        100
+        * minus_dm.ewm(
+            alpha=1 / 14,
+            adjust=False,
+        ).mean()
+        / atr_smooth.replace(0, float("nan"))
+    )
+
+    dx = (
+        100
+        * (plus_di - minus_di).abs()
+        / (plus_di + minus_di).replace(
+            0,
+            float("nan"),
+        )
+    )
+
+    df["adx"] = dx.ewm(
+        alpha=1 / 14,
+        adjust=False,
+    ).mean()
+
+    df["plus_di"] = plus_di
+    df["minus_di"] = minus_di
+
+    # Relative volume
     df["volume_avg"] = df["volume"].rolling(
         20
     ).mean()
 
     df["volume_ratio"] = (
         df["volume"]
-        /
-        df["volume_avg"].replace(
+        / df["volume_avg"].replace(
             0,
             float("nan"),
         )
     )
 
-    # Supporti e resistenze
+    # Recent market structure
     df["resistance"] = high.shift(
         1
     ).rolling(20).max()
@@ -521,26 +533,41 @@ def indicators(df):
         1
     ).rolling(20).min()
 
+    # Recent swing range for adaptive stop
+    df["swing_low"] = low.shift(
+        1
+    ).rolling(10).min()
+
+    df["swing_high"] = high.shift(
+        1
+    ).rolling(10).max()
+
+    # EMA momentum
+    df["ema20_slope"] = (
+        df["ema20"] - df["ema20"].shift(3)
+    )
+
     return df
 
 
 # ============================================================
-# CONTROLLO FRESCHEZZA CANDELE
+# FRESHNESS VALIDATION
 # ============================================================
 
-def latest_completed_bar(df, label, max_age):
+def get_latest_bar(df, label, max_age):
 
     if df.empty:
         raise RuntimeError(
-            f"Nessuna candela {label}"
+            f"No {label} candles"
         )
 
     bar = df.iloc[-1]
 
-    stamp = bar["timestamp"].to_pydatetime()
+    timestamp = bar["timestamp"].to_pydatetime()
 
     age = (
-        datetime.now(timezone.utc) - stamp
+        datetime.now(timezone.utc)
+        - timestamp
     )
 
     if (
@@ -548,99 +575,250 @@ def latest_completed_bar(df, label, max_age):
         or age > max_age
     ):
         raise RuntimeError(
-            f"Candela {label} non aggiornata: {age}"
+            f"Stale {label} candle: {age}"
         )
 
     return bar
 
 
 # ============================================================
-# ANALISI MULTI-TIMEFRAME
+# MARKET REGIME
 # ============================================================
 
-def no_signal(score, side, status):
+def market_regime(h1):
 
-    return {
-        "score": int(score),
-        "side": side,
-        "signal": None,
-        "status": status,
-    }
+    price = float(h1["close"])
+    ema20 = float(h1["ema20"])
+    ema50 = float(h1["ema50"])
+    ema200 = float(h1["ema200"])
+
+    slope = float(h1["ema20_slope"])
+
+    if (
+        price > ema20
+        and ema20 > ema50
+        and slope > 0
+    ):
+        return "BULLISH"
+
+    if (
+        price < ema20
+        and ema20 < ema50
+        and slope < 0
+    ):
+        return "BEARISH"
+
+    if price > ema200:
+        return "MILD_BULLISH"
+
+    if price < ema200:
+        return "MILD_BEARISH"
+
+    return "NEUTRAL"
 
 
-def analyze(symbol):
+# ============================================================
+# SIGNAL SCORING
+# ============================================================
 
-    # Download storico
-    m5 = indicators(
-        get_bars(symbol, "5m", 288)
-    )
+def score_setup(side, h1, m5):
 
-    h1 = indicators(
-        get_bars(symbol, "1h", 168)
-    )
+    score = 0
+    reasons = []
 
-    d1 = indicators(
-        get_bars(symbol, "1d", 250)
-    )
+    # --------------------------------------------------------
+    # 1. H1 TREND CONTEXT — 20 POINTS
+    # --------------------------------------------------------
 
-    # Ultime candele chiuse
-    b5 = latest_completed_bar(
-        m5,
-        "M5",
-        timedelta(minutes=MAX_M5_AGE_MINUTES),
-    )
+    regime = market_regime(h1)
 
-    b1h = latest_completed_bar(
-        h1,
-        "H1",
-        timedelta(minutes=MAX_H1_AGE_MINUTES),
-    )
+    if side == "LONG":
 
-    b1d = latest_completed_bar(
-        d1,
-        "D1",
-        timedelta(hours=MAX_D1_AGE_HOURS),
-    )
+        if regime == "BULLISH":
+            score += 20
+            reasons.append("Trend H1 rialzista")
 
-    # TREND PRINCIPALE H1 + CONFERMA OPERATIVA M5
-    # D1 resta un contesto: non blocca da solo un setup valido.
+        elif regime == "MILD_BULLISH":
+            score += 13
+            reasons.append("Contesto H1 positivo")
 
-    long_trend = (
-        b1h["close"] > b1h["ema20"] > b1h["ema50"]
-        and
-        b5["close"] > b5["ema20"] > b5["ema50"]
-    )
+        elif regime == "NEUTRAL":
+            score += 7
+            reasons.append("H1 neutrale")
 
-    short_trend = (
-        b1h["close"] < b1h["ema20"] < b1h["ema50"]
-        and
-        b5["close"] < b5["ema20"] < b5["ema50"]
-    )
+        else:
+            reasons.append("H1 contrario")
 
-    if not long_trend and not short_trend:
-        return no_signal(
-            0,
-            "NEUTRAL",
-            "Trend H1/M5 non confermato",
+    else:
+
+        if regime == "BEARISH":
+            score += 20
+            reasons.append("Trend H1 ribassista")
+
+        elif regime == "MILD_BEARISH":
+            score += 13
+            reasons.append("Contesto H1 negativo")
+
+        elif regime == "NEUTRAL":
+            score += 7
+            reasons.append("H1 neutrale")
+
+        else:
+            reasons.append("H1 contrario")
+
+    # --------------------------------------------------------
+    # 2. M5 EMA STRUCTURE — 15 POINTS
+    # --------------------------------------------------------
+
+    if side == "LONG":
+
+        if (
+            m5["close"] > m5["ema20"]
+            and m5["ema20"] > m5["ema50"]
+        ):
+            score += 15
+            reasons.append("EMA M5 rialziste")
+
+        elif m5["close"] > m5["ema20"]:
+            score += 9
+            reasons.append("Prezzo sopra EMA20")
+
+    else:
+
+        if (
+            m5["close"] < m5["ema20"]
+            and m5["ema20"] < m5["ema50"]
+        ):
+            score += 15
+            reasons.append("EMA M5 ribassiste")
+
+        elif m5["close"] < m5["ema20"]:
+            score += 9
+            reasons.append("Prezzo sotto EMA20")
+
+    # --------------------------------------------------------
+    # 3. MACD — 15 POINTS
+    # --------------------------------------------------------
+
+    if side == "LONG":
+
+        if (
+            m5["macd"] > m5["macd_signal"]
+            and m5["macd_hist"] > 0
+        ):
+            score += 15
+            reasons.append("MACD positivo")
+
+        elif m5["macd_hist"] > 0:
+            score += 8
+            reasons.append("Momentum MACD in recupero")
+
+    else:
+
+        if (
+            m5["macd"] < m5["macd_signal"]
+            and m5["macd_hist"] < 0
+        ):
+            score += 15
+            reasons.append("MACD negativo")
+
+        elif m5["macd_hist"] < 0:
+            score += 8
+            reasons.append("Momentum MACD negativo")
+
+    # --------------------------------------------------------
+    # 4. RSI — 10 POINTS
+    # --------------------------------------------------------
+
+    rsi = float(m5["rsi"])
+
+    if side == "LONG":
+
+        if 50 <= rsi <= 68:
+            score += 10
+            reasons.append("RSI favorevole")
+
+        elif 45 <= rsi < 50:
+            score += 6
+
+        elif 68 < rsi <= 73:
+            score += 5
+
+    else:
+
+        if 32 <= rsi <= 50:
+            score += 10
+            reasons.append("RSI favorevole")
+
+        elif 50 < rsi <= 55:
+            score += 6
+
+        elif 27 <= rsi < 32:
+            score += 5
+
+    # --------------------------------------------------------
+    # 5. PRICE ACTION — 20 POINTS
+    # --------------------------------------------------------
+
+    bullish = m5["close"] > m5["open"]
+    bearish = m5["close"] < m5["open"]
+
+    if side == "LONG":
+
+        breakout = (
+            pd.notna(m5["resistance"])
+            and m5["close"] > m5["resistance"]
         )
 
-    side = (
-        "LONG"
-        if long_trend
-        else "SHORT"
-    )
+        pullback = (
+            abs(m5["close"] - m5["ema20"])
+            <= 0.55 * m5["atr"]
+            and m5["close"] > m5["ema20"]
+        )
 
-    # D1: conferma aggiuntiva, non obbligatoria
-    daily_aligned = (
-        b1d["close"] > b1d["ema20"] > b1d["ema50"]
-        if side == "LONG"
-        else
-        b1d["close"] < b1d["ema20"] < b1d["ema50"]
-    )
+        reclaim = (
+            m5["open"] < m5["ema20"]
+            and m5["close"] > m5["ema20"]
+        )
 
-    # Direzione candela M5
-    bullish = b5["close"] > b5["open"]
-    bearish = b5["close"] < b5["open"]
+    else:
+
+        breakout = (
+            pd.notna(m5["support"])
+            and m5["close"] < m5["support"]
+        )
+
+        pullback = (
+            abs(m5["close"] - m5["ema20"])
+            <= 0.55 * m5["atr"]
+            and m5["close"] < m5["ema20"]
+        )
+
+        reclaim = (
+            m5["open"] > m5["ema20"]
+            and m5["close"] < m5["ema20"]
+        )
+
+    structure = None
+
+    if breakout:
+        score += 20
+        structure = "Breakout 20 barre"
+        reasons.append("Breakout confermato")
+
+    elif reclaim:
+        score += 17
+        structure = "EMA20 reclaim"
+        reasons.append("Recupero EMA20")
+
+    elif pullback:
+        score += 16
+        structure = "Pullback EMA20"
+        reasons.append("Pullback tecnico")
+
+    # --------------------------------------------------------
+    # 6. CANDLE CONFIRMATION — 10 POINTS
+    # --------------------------------------------------------
 
     candle_ok = (
         bullish
@@ -648,148 +826,309 @@ def analyze(symbol):
         else bearish
     )
 
-    # MACD
-    macd_ok = (
-        (
-            b5["macd"] > b5["macd_signal"]
-            and b5["macd_hist"] > 0
-        )
-        if side == "LONG"
-        else (
-            b5["macd"] < b5["macd_signal"]
-            and b5["macd_hist"] < 0
-        )
+    candle_range = float(
+        m5["high"] - m5["low"]
     )
 
-    # RSI: conferma aggiuntiva più flessibile
-    rsi_ok = (
-        48 <= b5["rsi"] <= 72
-        if side == "LONG"
-        else
-        28 <= b5["rsi"] <= 52
-    )
+    if candle_range > 0:
 
-    # Volume relativo: conferma aggiuntiva
-    volume_ok = (
-        pd.notna(b5["volume_ratio"])
-        and b5["volume_ratio"] >= 0.90
-    )
+        body_ratio = abs(
+            float(m5["close"] - m5["open"])
+        ) / candle_range
 
-    price = float(b5["close"])
-    atr = float(b5["atr"])
+    else:
+        body_ratio = 0
+
+    if candle_ok and body_ratio >= 0.55:
+        score += 10
+        reasons.append("Candela direzionale forte")
+
+    elif candle_ok:
+        score += 6
+        reasons.append("Candela direzionale")
+
+    # --------------------------------------------------------
+    # 7. ADX — 5 POINTS
+    # --------------------------------------------------------
+
+    adx = float(m5["adx"])
+
+    if adx >= 25:
+        score += 5
+        reasons.append("Forza del movimento elevata")
+
+    elif adx >= 18:
+        score += 3
+
+    # --------------------------------------------------------
+    # 8. VOLUME — 5 POINTS
+    # --------------------------------------------------------
+
+    volume_ratio = m5["volume_ratio"]
+
+    if pd.notna(volume_ratio):
+
+        if volume_ratio >= 1.20:
+            score += 5
+            reasons.append("Volume relativo elevato")
+
+        elif volume_ratio >= 0.90:
+            score += 3
+
+    return {
+        "score": min(int(score), 100),
+        "regime": regime,
+        "structure": structure,
+        "reasons": reasons,
+        "breakout": breakout,
+        "pullback": pullback,
+        "reclaim": reclaim,
+        "candle_ok": candle_ok,
+    }
+
+
+# ============================================================
+# ADAPTIVE STOP LOSS
+# ============================================================
+
+def calculate_risk(side, m5):
+
+    entry = float(m5["close"])
+    atr = float(m5["atr"])
 
     if (
         not pd.notna(atr)
-        or not pd.notna(price)
         or atr <= 0
-        or price <= 0
+        or entry <= 0
     ):
-        return no_signal(
-            0,
-            side,
-            "ATR o prezzo non valido",
-        )
+        return None
 
-    # BREAKOUT / PULLBACK
     if side == "LONG":
 
-        breakout = (
-            pd.notna(b5["resistance"])
-            and price > float(b5["resistance"])
+        atr_stop = (
+            entry - ATR_STOP_MULTIPLIER * atr
         )
 
-        pullback = (
-            abs(price - float(b5["ema20"]))
-            <= 0.35 * atr
-            and bullish
-            and price > b5["ema20"]
+        swing_stop = (
+            float(m5["swing_low"])
+            - SWING_BUFFER_ATR * atr
         )
+
+        stop = min(
+            atr_stop,
+            swing_stop,
+        )
+
+        distance = entry - stop
 
     else:
 
-        breakout = (
-            pd.notna(b5["support"])
-            and price < float(b5["support"])
+        atr_stop = (
+            entry + ATR_STOP_MULTIPLIER * atr
         )
 
-        pullback = (
-            abs(price - float(b5["ema20"]))
-            <= 0.35 * atr
-            and bearish
-            and price < b5["ema20"]
+        swing_stop = (
+            float(m5["swing_high"])
+            + SWING_BUFFER_ATR * atr
         )
 
-    structure_ok = breakout or pullback
-
-    # ========================================================
-    # SCORE 0-100
-    # ========================================================
-
-    score = 30
-
-    # Conferme principali
-    score += 20 if macd_ok else 0
-    score += 20 if structure_ok else 0
-    score += 10 if candle_ok else 0
-
-    # Conferme aggiuntive
-    score += 10 if rsi_ok else 0
-    score += 5 if volume_ok else 0
-    score += 5 if daily_aligned else 0
-
-    # MACD, struttura e candela restano obbligatori
-    if not macd_ok or not structure_ok or not candle_ok:
-        return no_signal(
-            score,
-            side,
-            "Conferme obbligatorie assenti",
+        stop = max(
+            atr_stop,
+            swing_stop,
         )
+
+        distance = stop - entry
+
+    if distance <= 0:
+        return None
+
+    # Evita stop eccessivamente ampi
+    if distance > MAX_STOP_ATR * atr:
+        return None
+
+    targets = []
+
+    for multiple in TP_R_MULTIPLIERS:
+
+        if side == "LONG":
+            targets.append(
+                entry + distance * multiple
+            )
+
+        else:
+            targets.append(
+                entry - distance * multiple
+            )
+
+    return {
+        "entry": entry,
+        "stop": stop,
+        "risk_distance": distance,
+        "risk_atr": distance / atr,
+        "targets": targets,
+        "atr": atr,
+    }
+
+
+# ============================================================
+# ANALYSIS ENGINE
+# ============================================================
+
+def analyze(symbol):
+
+    m5 = calculate_indicators(
+        get_bars(symbol, "5m", 288)
+    )
+
+    h1 = calculate_indicators(
+        get_bars(symbol, "1h", 250)
+    )
+
+    d1 = calculate_indicators(
+        get_bars(symbol, "1d", 250)
+    )
+
+    b5 = get_latest_bar(
+        m5,
+        "M5",
+        timedelta(minutes=MAX_M5_AGE_MINUTES),
+    )
+
+    b1h = get_latest_bar(
+        h1,
+        "H1",
+        timedelta(minutes=MAX_H1_AGE_MINUTES),
+    )
+
+    b1d = get_latest_bar(
+        d1,
+        "D1",
+        timedelta(hours=MAX_D1_AGE_HOURS),
+    )
+
+    # Direction from M5 structure and momentum
+    bullish_bias = (
+        b5["close"] > b5["ema20"]
+        and b5["ema20_slope"] > 0
+    )
+
+    bearish_bias = (
+        b5["close"] < b5["ema20"]
+        and b5["ema20_slope"] < 0
+    )
+
+    if bullish_bias:
+        side = "LONG"
+
+    elif bearish_bias:
+        side = "SHORT"
+
+    else:
+        return {
+            "signal": None,
+            "score": 0,
+            "status": "M5 direction not confirmed",
+        }
+
+    # Calculate multi-factor score
+    evaluation = score_setup(
+        side,
+        b1h,
+        b5,
+    )
+
+    score = evaluation["score"]
+
+    # Minimum structural requirements
+    if evaluation["structure"] is None:
+
+        return {
+            "signal": None,
+            "score": score,
+            "status": "No valid price structure",
+        }
+
+    if not evaluation["candle_ok"]:
+
+        return {
+            "signal": None,
+            "score": score,
+            "status": "Candle confirmation missing",
+        }
+
+    # Avoid very weak momentum
+    if (
+        side == "LONG"
+        and b5["macd_hist"] < 0
+    ):
+        return {
+            "signal": None,
+            "score": score,
+            "status": "Negative MACD momentum",
+        }
+
+    if (
+        side == "SHORT"
+        and b5["macd_hist"] > 0
+    ):
+        return {
+            "signal": None,
+            "score": score,
+            "status": "Positive MACD momentum",
+        }
 
     if score < MIN_SCORE:
-        return no_signal(
-            score,
-            side,
-            f"Sotto soglia {MIN_SCORE}",
-        )
 
-    # ========================================================
-    # STOP LOSS E TAKE PROFIT
-    # ========================================================
+        return {
+            "signal": None,
+            "score": score,
+            "status": f"Below threshold {MIN_SCORE}",
+        }
 
-    risk = 1.5 * atr
+    risk = calculate_risk(
+        side,
+        b5,
+    )
 
-    if side == "LONG":
+    if risk is None:
 
-        stop = price - risk
+        return {
+            "signal": None,
+            "score": score,
+            "status": "Risk distance not acceptable",
+        }
 
-        targets = [
-            price + risk * 1.5,
-            price + risk * 2.5,
-            price + risk * 3.5,
-        ]
+    # D1 context
+    daily_context = "Neutral"
 
-    else:
+    if (
+        b1d["close"] > b1d["ema20"]
+        and b1d["ema20"] > b1d["ema50"]
+    ):
+        daily_context = "Bullish"
 
-        stop = price + risk
-
-        targets = [
-            price - risk * 1.5,
-            price - risk * 2.5,
-            price - risk * 3.5,
-        ]
+    elif (
+        b1d["close"] < b1d["ema20"]
+        and b1d["ema20"] < b1d["ema50"]
+    ):
+        daily_context = "Bearish"
 
     signal = {
 
         "symbol": symbol,
         "side": side,
-        "score": int(score),
+        "score": score,
 
-        "entry": price,
-        "stop": stop,
-        "targets": targets,
+        "entry": risk["entry"],
+        "stop": risk["stop"],
+        "targets": risk["targets"],
+
+        "risk_distance": risk["risk_distance"],
+        "risk_atr": risk["risk_atr"],
+        "atr": risk["atr"],
 
         "rsi": float(b5["rsi"]),
-        "atr": atr,
+        "adx": float(b5["adx"]),
 
         "volume": (
             float(b5["volume_ratio"])
@@ -797,32 +1136,25 @@ def analyze(symbol):
             else 0.0
         ),
 
-        "structure": (
-            "Breakout 20 barre"
-            if breakout
-            else "Pullback EMA20"
-        ),
+        "structure": evaluation["structure"],
+        "regime": evaluation["regime"],
+        "daily_context": daily_context,
 
-        "daily_context": (
-            "Allineato"
-            if daily_aligned
-            else "Non allineato"
-        ),
+        "reasons": evaluation["reasons"],
 
         "time": b5["timestamp"].isoformat(),
 
     }
 
     return {
-        "score": int(score),
-        "side": side,
         "signal": signal,
-        "status": "Setup valido",
+        "score": score,
+        "status": "Valid setup",
     }
 
 
 # ============================================================
-# MEMORIA PERSISTENTE DEI SEGNALI
+# STATE MANAGEMENT
 # ============================================================
 
 def load_state():
@@ -835,30 +1167,23 @@ def load_state():
             )
         )
 
-        return (
-            data
-            if isinstance(data, dict)
-            else {}
-        )
+        if isinstance(data, dict):
+            return data
 
     except FileNotFoundError:
-
-        return {}
+        pass
 
     except json.JSONDecodeError:
+        log.warning("Invalid state file")
 
-        log.warning(
-            "Memoria segnali non leggibile"
-        )
-
-        return {}
+    return {}
 
 
 def save_state(state):
 
-    temp = STATE_FILE.with_suffix(".tmp")
+    temporary = STATE_FILE.with_suffix(".tmp")
 
-    temp.write_text(
+    temporary.write_text(
         json.dumps(
             state,
             indent=2,
@@ -867,7 +1192,7 @@ def save_state(state):
         encoding="utf-8",
     )
 
-    temp.replace(STATE_FILE)
+    temporary.replace(STATE_FILE)
 
 
 def is_new_setup(signal, state):
@@ -880,11 +1205,46 @@ def is_new_setup(signal, state):
     if not old.get("active", False):
         return True
 
-    return (
-        old.get("side") != signal["side"]
-        or
-        old.get("structure") != signal["structure"]
+    if old.get("side") != signal["side"]:
+        return True
+
+    now = datetime.now(timezone.utc)
+
+    try:
+
+        last_sent = datetime.fromisoformat(
+            old["sent_at"]
+        )
+
+        if last_sent.tzinfo is None:
+            last_sent = last_sent.replace(
+                tzinfo=timezone.utc
+            )
+
+    except Exception:
+        return True
+
+    elapsed = (
+        now - last_sent
+    ).total_seconds() / 60
+
+    score_improved = (
+        signal["score"]
+        >= old.get("score", 0)
+        + SCORE_IMPROVEMENT_FOR_REENTRY
     )
+
+    new_bar = (
+        signal["time"] != old.get("bar_time")
+    )
+
+    if elapsed >= SIGNAL_COOLDOWN_MINUTES and new_bar:
+        return True
+
+    if score_improved and new_bar:
+        return True
+
+    return False
 
 
 def mark_active(signal, state):
@@ -896,6 +1256,8 @@ def mark_active(signal, state):
         "side": signal["side"],
 
         "structure": signal["structure"],
+
+        "score": signal["score"],
 
         "bar_time": signal["time"],
 
@@ -918,7 +1280,7 @@ def mark_inactive(symbol, state):
 
             "last_side": old.get("side"),
 
-            "last_structure": old.get("structure"),
+            "last_score": old.get("score"),
 
             "invalidated_at": datetime.now(
                 timezone.utc
@@ -932,17 +1294,13 @@ def mark_inactive(symbol, state):
 
 
 # ============================================================
-# FORMATTAZIONE PREZZI
+# MESSAGE FORMAT
 # ============================================================
 
 def format_price(value):
 
     return f"{value:,.2f}"
 
-
-# ============================================================
-# GENERAZIONE MESSAGGIO TELEGRAM
-# ============================================================
 
 def build_message(signal, tick):
 
@@ -954,45 +1312,56 @@ def build_message(signal, tick):
 
     t1, t2, t3 = signal["targets"]
 
+    reasons = "\n".join(
+        f"• {reason}"
+        for reason in signal["reasons"]
+    )
+
     return (
 
-        f"<b>🔔 PREMIUM SETUP — "
-        f"{signal['score']}/100</b>\n\n"
+        f"<b>🚨 PREMIUM SETUP V4</b>\n"
+        f"<b>Score: {signal['score']}/100</b>\n\n"
 
         f"{ASSETS[signal['symbol']]}\n"
 
-        f"{icon} <b>{signal['side']}</b>\n"
-
-        f"⏱ Timing M5 | Trend H1 + M5\n\n"
+        f"{icon} <b>{signal['side']}</b>\n\n"
 
         f"📍 Entry tecnica: "
         f"<code>{format_price(signal['entry'])}</code>\n"
 
         f"🛑 Stop Loss: "
-        f"<code>{format_price(signal['stop'])}</code>\n\n"
+        f"<code>{format_price(signal['stop'])}</code>\n"
+
+        f"📏 Distanza stop: "
+        f"{signal['risk_atr']:.2f} ATR\n\n"
 
         f"🎯 TP1: "
-        f"<code>{format_price(t1)}</code> (1.5R)\n"
+        f"<code>{format_price(t1)}</code>\n"
 
         f"🎯 TP2: "
-        f"<code>{format_price(t2)}</code> (2.5R)\n"
+        f"<code>{format_price(t2)}</code>\n"
 
         f"🎯 TP3: "
-        f"<code>{format_price(t3)}</code> (3.5R)\n\n"
+        f"<code>{format_price(t3)}</code>\n\n"
 
         f"📊 RSI: {signal['rsi']:.1f}\n"
 
-        f"📈 Tick volume relativo: "
+        f"📈 ADX: {signal['adx']:.1f}\n"
+
+        f"📦 Volume relativo: "
         f"{signal['volume']:.2f}x\n"
 
         f"🧩 Struttura: "
         f"{signal['structure']}\n"
 
-        f"📅 Contesto D1: "
-        f"{signal['daily_context']}\n"
+        f"📉 Regime H1: "
+        f"{signal['regime']}\n"
 
-        f"📐 ATR: "
-        f"{format_price(signal['atr'])}\n"
+        f"📅 Contesto D1: "
+        f"{signal['daily_context']}\n\n"
+
+        f"<b>Conferme rilevate:</b>\n"
+        f"{reasons}\n\n"
 
         f"💱 Prezzo medio feed: "
         f"{format_price(tick['_mid'])}\n"
@@ -1000,29 +1369,26 @@ def build_message(signal, tick):
         f"↔️ Spread feed: "
         f"{format_price(tick['_spread'])}\n"
 
-        f"🕒 Candela: {signal['time']}\n"
+        f"🕒 Candela: {signal['time']}\n\n"
 
-        f"📡 Fonte: "
-        f"{tick.get('source', 'Feed esterno')}\n\n"
-
-        f"<i>Feed indicativo Biquote/MT5: "
-        f"non è una quotazione ufficiale o garantita ActivTrades. "
-        f"Verifica prezzi, spread e livelli sul tuo MT5. "
-        f"Il tick volume non è volume reale centralizzato. "
-        f"Score rule-based, non probabilità di profitto. "
+        f"<i>Segnale tecnico indicativo. "
+        f"Prezzi Biquote non garantiti uguali ad ActivTrades. "
+        f"Verifica ingresso, spread e livelli su MT5. "
+        f"Stop loss non garantito al prezzo indicato. "
+        f"Score non rappresenta una probabilità di profitto. "
         f"Nessun ordine automatico.</i>"
 
     )
 
 
 # ============================================================
-# ANALISI SINGOLO STRUMENTO
+# PROCESS ONE SYMBOL
 # ============================================================
 
 def process_symbol(symbol, state):
 
     log.info(
-        "Analisi strumento: %s",
+        "Analyzing %s",
         symbol,
     )
 
@@ -1038,7 +1404,7 @@ def process_symbol(symbol, state):
             save_state(state)
 
         log.info(
-            "%s: nessun setup | Score %s | %s",
+            "%s | No setup | Score %s | %s",
             symbol,
             result.get("score"),
             result.get("status"),
@@ -1046,11 +1412,17 @@ def process_symbol(symbol, state):
 
         return False
 
-    # Anti-duplicazione
+    log.info(
+        "%s | Candidate %s | Score %s",
+        symbol,
+        signal["side"],
+        signal["score"],
+    )
+
     if not is_new_setup(signal, state):
 
         log.info(
-            "%s: setup già attivo, nessun duplicato",
+            "%s | Duplicate/cooldown",
             symbol,
         )
 
@@ -1061,7 +1433,6 @@ def process_symbol(symbol, state):
         tick,
     )
 
-    # Prima invia, poi salva lo stato.
     send_telegram(message)
 
     mark_active(
@@ -1072,7 +1443,7 @@ def process_symbol(symbol, state):
     save_state(state)
 
     log.info(
-        "%s: NUOVO SETUP INVIATO | %s | %s/100",
+        "%s | SIGNAL SENT | %s | %s/100",
         symbol,
         signal["side"],
         signal["score"],
@@ -1082,7 +1453,7 @@ def process_symbol(symbol, state):
 
 
 # ============================================================
-# CICLO DI SCANSIONE CONTINUA
+# MAIN LOOP
 # ============================================================
 
 def main():
@@ -1092,62 +1463,60 @@ def main():
 
     state = load_state()
 
-    # Crea subito state.json anche se non ci sono segnali.
+    # Ensure persistent state file exists
     save_state(state)
+
+    started = time.monotonic()
 
     total_sent = 0
     total_errors = 0
 
-    window_started = time.monotonic()
-
-    next_scan = window_started
-
     log.info(
         "=================================================="
     )
 
     log.info(
-        "PREMIUM TRADING SIGNALS AVVIATO"
+        "PREMIUM TRADING SIGNALS V4 STARTED"
     )
 
     log.info(
-        "Scansione interna: ogni %s secondi",
-        SCAN_INTERVAL_SECONDS,
-    )
-
-    log.info(
-        "Durata sessione: %s secondi",
-        RUN_WINDOW_SECONDS,
-    )
-
-    log.info(
-        "Punteggio minimo: %s/100",
+        "Minimum score: %s/100",
         MIN_SCORE,
     )
 
     log.info(
-        "Strumenti: GOLD e US TECH 100"
+        "Scan interval: %s seconds",
+        SCAN_INTERVAL_SECONDS,
     )
 
     log.info(
-        "Modalità: SOLO SEGNALI, NESSUN ORDINE"
+        "Session duration: %s seconds",
+        RUN_WINDOW_SECONDS,
+    )
+
+    log.info(
+        "Assets: XAUUSD / USTEC"
+    )
+
+    log.info(
+        "Automatic trading: DISABLED"
     )
 
     log.info(
         "=================================================="
     )
 
+    next_scan = started
+
     while (
-        time.monotonic() - window_started
+        time.monotonic() - started
         < RUN_WINDOW_SECONDS
     ):
 
         cycle_sent = 0
         cycle_errors = 0
 
-        log.info(
-            "NUOVO CICLO DI ANALISI"
-        )
+        log.info("NEW ANALYSIS CYCLE")
 
         for symbol in ASSETS:
 
@@ -1164,7 +1533,7 @@ def main():
                 cycle_errors += 1
 
                 log.error(
-                    "%s: errore rete/provider: %s",
+                    "%s | Provider/network error: %s",
                     symbol,
                     exc,
                 )
@@ -1174,7 +1543,7 @@ def main():
                 cycle_errors += 1
 
                 log.exception(
-                    "%s: errore analisi: %s",
+                    "%s | Analysis error: %s",
                     symbol,
                     exc,
                 )
@@ -1183,51 +1552,50 @@ def main():
         total_errors += cycle_errors
 
         log.info(
-            "CICLO TERMINATO | "
-            "Nuovi segnali: %s | Errori: %s",
+            "Cycle finished | Signals: %s | Errors: %s",
             cycle_sent,
             cycle_errors,
         )
 
-        next_scan = max(
-            next_scan + SCAN_INTERVAL_SECONDS,
-            time.monotonic(),
-        )
+        next_scan += SCAN_INTERVAL_SECONDS
 
-        remaining_window = (
+        remaining = (
             RUN_WINDOW_SECONDS
-            - (time.monotonic() - window_started)
+            - (time.monotonic() - started)
         )
 
-        sleep_for = min(
-            next_scan - time.monotonic(),
-            remaining_window,
+        sleep_time = min(
+            max(
+                0,
+                next_scan - time.monotonic(),
+            ),
+            remaining,
         )
 
-        if sleep_for > 0:
+        if sleep_time > 0:
 
             log.info(
-                "Prossimo controllo tra %.0f secondi",
-                sleep_for,
+                "Next scan in %.0f seconds",
+                sleep_time,
             )
 
-            time.sleep(sleep_for)
+            time.sleep(sleep_time)
 
     log.info(
         "=================================================="
     )
 
     log.info(
-        "SESSIONE TERMINATA"
+        "SESSION COMPLETED"
     )
 
     log.info(
-        "Totale segnali inviati: %s",
+        "Signals sent: %s",
         total_sent,
     )
 
     log.info(
-        "Totale errori: %s",
+        "Errors: %s",
         total_errors,
     )
 
@@ -1237,7 +1605,7 @@ def main():
 
 
 # ============================================================
-# AVVIO
+# START
 # ============================================================
 
 if __name__ == "__main__":
