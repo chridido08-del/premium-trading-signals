@@ -29,7 +29,8 @@ SISTEMA OPERATIVO:
 - Controllo freschezza dei dati
 
 STRATEGIA:
-- Trend D1 / H1 / M5
+- Trend principale H1 + conferma M5
+- D1 come contesto aggiuntivo
 - EMA 20 / EMA 50 / EMA 200
 - RSI 14
 - MACD 12 / 26 / 9
@@ -37,7 +38,7 @@ STRATEGIA:
 - Volume relativo
 - Breakout 20 barre
 - Pullback EMA20
-- Score minimo 82/100
+- Score minimo 80/100
 - Stop Loss 1.5 ATR
 - Target 1.5R / 2.5R / 3.5R
 
@@ -62,25 +63,20 @@ from datetime import datetime, timedelta, timezone
 DATA_URL = "https://biquote.io/api"
 TELEGRAM_URL = "https://api.telegram.org"
 
-MIN_SCORE = 82
+MIN_SCORE = 80
 
 STATE_FILE = Path("state.json")
 
 TIMEOUT = 20
 
-# Frequenza dei controlli interni
 SCAN_INTERVAL_SECONDS = 60
-
-# Durata di ogni esecuzione GitHub Actions
 RUN_WINDOW_SECONDS = 210
 
-# Controlli di qualità dei dati
 MAX_TICK_AGE_SECONDS = 120
 MAX_M5_AGE_MINUTES = 12
 MAX_H1_AGE_MINUTES = 120
 MAX_D1_AGE_HOURS = 72
 
-# Tolleranza sullo spread relativo al prezzo
 MAX_RELATIVE_SPREAD = 0.0015
 
 ASSETS = {
@@ -147,7 +143,6 @@ def request_json(url, params=None):
         )
 
     if response.status_code == 429:
-
         retry_after = response.headers.get(
             "Retry-After",
             "60",
@@ -163,13 +158,11 @@ def request_json(url, params=None):
         payload = response.json()
 
     except ValueError as exc:
-
         raise RuntimeError(
             "Risposta JSON non valida"
         ) from exc
 
     if not isinstance(payload, dict):
-
         raise RuntimeError(
             "Formato API inatteso"
         )
@@ -186,9 +179,7 @@ def send_telegram(message):
     token = get_secret("TELEGRAM_BOT_TOKEN")
     chat_id = get_secret("TELEGRAM_CHAT_ID")
 
-    url = (
-        f"{TELEGRAM_URL}/bot{token}/sendMessage"
-    )
+    url = f"{TELEGRAM_URL}/bot{token}/sendMessage"
 
     response = SESSION.post(
         url,
@@ -207,13 +198,11 @@ def send_telegram(message):
         payload = response.json()
 
     except ValueError as exc:
-
         raise RuntimeError(
             "Risposta Telegram non valida"
         ) from exc
 
     if not isinstance(payload, dict) or not payload.get("ok"):
-
         raise RuntimeError(
             f"Invio Telegram non confermato: {payload}"
         )
@@ -246,7 +235,6 @@ def get_tick(symbol):
     ]
 
     if missing:
-
         raise RuntimeError(
             f"{symbol}: campi tick mancanti: {missing}"
         )
@@ -258,7 +246,6 @@ def get_tick(symbol):
     )
 
     if pd.isna(stamp):
-
         raise RuntimeError(
             f"{symbol}: timestamp non valido"
         )
@@ -269,7 +256,6 @@ def get_tick(symbol):
     ).total_seconds()
 
     if age < -30 or age > MAX_TICK_AGE_SECONDS:
-
         raise RuntimeError(
             f"{symbol}: tick non aggiornato ({age:.0f}s)"
         )
@@ -291,7 +277,6 @@ def get_tick(symbol):
         or ask < bid
         or spread < 0
     ):
-
         raise RuntimeError(
             f"{symbol}: quotazione non valida"
         )
@@ -299,7 +284,6 @@ def get_tick(symbol):
     relative_spread = spread / mid
 
     if relative_spread > MAX_RELATIVE_SPREAD:
-
         raise RuntimeError(
             f"{symbol}: spread eccessivo "
             f"({relative_spread:.5%})"
@@ -329,7 +313,6 @@ def get_bars(symbol, interval, limit):
     rows = payload.get("bars", [])
 
     if not isinstance(rows, list) or not rows:
-
         raise RuntimeError(
             f"{symbol}: nessuna candela {interval}"
         )
@@ -348,7 +331,6 @@ def get_bars(symbol, interval, limit):
     missing = required.difference(df.columns)
 
     if missing:
-
         raise RuntimeError(
             f"{symbol}: schema incompleto: {sorted(missing)}"
         )
@@ -358,7 +340,6 @@ def get_bars(symbol, interval, limit):
     ].copy()
 
     if df.empty:
-
         raise RuntimeError(
             f"{symbol}: nessuna candela completata"
         )
@@ -375,28 +356,24 @@ def get_bars(symbol, interval, limit):
         "low",
         "close",
     ):
-
         df[col] = pd.to_numeric(
             df[col],
             errors="coerce",
         )
 
     if "tickVolume" in df.columns:
-
         df["volume"] = pd.to_numeric(
             df["tickVolume"],
             errors="coerce",
         )
 
     elif "volume" in df.columns:
-
         df["volume"] = pd.to_numeric(
             df["volume"],
             errors="coerce",
         )
 
     else:
-
         df["volume"] = 0.0
 
     df = (
@@ -418,7 +395,6 @@ def get_bars(symbol, interval, limit):
     )
 
     if len(df) < 60:
-
         raise RuntimeError(
             f"{symbol}: storico insufficiente "
             f"{interval}: {len(df)} barre"
@@ -555,7 +531,6 @@ def indicators(df):
 def latest_completed_bar(df, label, max_age):
 
     if df.empty:
-
         raise RuntimeError(
             f"Nessuna candela {label}"
         )
@@ -572,7 +547,6 @@ def latest_completed_bar(df, label, max_age):
         age < timedelta(seconds=-30)
         or age > max_age
     ):
-
         raise RuntimeError(
             f"Candela {label} non aggiornata: {age}"
         )
@@ -628,30 +602,26 @@ def analyze(symbol):
         timedelta(hours=MAX_D1_AGE_HOURS),
     )
 
-    # TREND LONG
+    # TREND PRINCIPALE H1 + CONFERMA OPERATIVA M5
+    # D1 resta un contesto: non blocca da solo un setup valido.
+
     long_trend = (
-        b1d["close"] > b1d["ema20"] > b1d["ema50"]
-        and
         b1h["close"] > b1h["ema20"] > b1h["ema50"]
         and
         b5["close"] > b5["ema20"] > b5["ema50"]
     )
 
-    # TREND SHORT
     short_trend = (
-        b1d["close"] < b1d["ema20"] < b1d["ema50"]
-        and
         b1h["close"] < b1h["ema20"] < b1h["ema50"]
         and
         b5["close"] < b5["ema20"] < b5["ema50"]
     )
 
     if not long_trend and not short_trend:
-
         return no_signal(
             0,
             "NEUTRAL",
-            "Trend non allineato",
+            "Trend H1/M5 non confermato",
         )
 
     side = (
@@ -660,7 +630,15 @@ def analyze(symbol):
         else "SHORT"
     )
 
-    # Direzione candela
+    # D1: conferma aggiuntiva, non obbligatoria
+    daily_aligned = (
+        b1d["close"] > b1d["ema20"] > b1d["ema50"]
+        if side == "LONG"
+        else
+        b1d["close"] < b1d["ema20"] < b1d["ema50"]
+    )
+
+    # Direzione candela M5
     bullish = b5["close"] > b5["open"]
     bearish = b5["close"] < b5["open"]
 
@@ -683,18 +661,18 @@ def analyze(symbol):
         )
     )
 
-    # RSI - FILTRI LEGGERMENTE PIÙ FLESSIBILI
+    # RSI: conferma aggiuntiva più flessibile
     rsi_ok = (
-        50 <= b5["rsi"] <= 70
+        48 <= b5["rsi"] <= 72
         if side == "LONG"
         else
-        30 <= b5["rsi"] <= 50
+        28 <= b5["rsi"] <= 52
     )
 
-    # Volume relativo - SOGLIA LEGGERMENTE RIDOTTA
+    # Volume relativo: conferma aggiuntiva
     volume_ok = (
         pd.notna(b5["volume_ratio"])
-        and b5["volume_ratio"] >= 1.00
+        and b5["volume_ratio"] >= 0.90
     )
 
     price = float(b5["close"])
@@ -706,7 +684,6 @@ def analyze(symbol):
         or atr <= 0
         or price <= 0
     ):
-
         return no_signal(
             0,
             side,
@@ -745,20 +722,23 @@ def analyze(symbol):
     structure_ok = breakout or pullback
 
     # ========================================================
-    # SCORE ORIGINALE 0-100
+    # SCORE 0-100
     # ========================================================
 
     score = 30
 
+    # Conferme principali
     score += 20 if macd_ok else 0
     score += 20 if structure_ok else 0
-    score += 10 if volume_ok else 0
-    score += 10 if rsi_ok else 0
     score += 10 if candle_ok else 0
 
-    # CONFERME OBBLIGATORIE
-    if not macd_ok or not structure_ok:
+    # Conferme aggiuntive
+    score += 10 if rsi_ok else 0
+    score += 5 if volume_ok else 0
+    score += 5 if daily_aligned else 0
 
+    # MACD, struttura e candela restano obbligatori
+    if not macd_ok or not structure_ok or not candle_ok:
         return no_signal(
             score,
             side,
@@ -766,7 +746,6 @@ def analyze(symbol):
         )
 
     if score < MIN_SCORE:
-
         return no_signal(
             score,
             side,
@@ -822,6 +801,12 @@ def analyze(symbol):
             "Breakout 20 barre"
             if breakout
             else "Pullback EMA20"
+        ),
+
+        "daily_context": (
+            "Allineato"
+            if daily_aligned
+            else "Non allineato"
         ),
 
         "time": b5["timestamp"].isoformat(),
@@ -893,7 +878,6 @@ def is_new_setup(signal, state):
     )
 
     if not old.get("active", False):
-
         return True
 
     return (
@@ -979,7 +963,7 @@ def build_message(signal, tick):
 
         f"{icon} <b>{signal['side']}</b>\n"
 
-        f"⏱ Timing M5 | Trend H1 + D1\n\n"
+        f"⏱ Timing M5 | Trend H1 + M5\n\n"
 
         f"📍 Entry tecnica: "
         f"<code>{format_price(signal['entry'])}</code>\n"
@@ -1003,6 +987,9 @@ def build_message(signal, tick):
 
         f"🧩 Struttura: "
         f"{signal['structure']}\n"
+
+        f"📅 Contesto D1: "
+        f"{signal['daily_context']}\n"
 
         f"📐 ATR: "
         f"{format_price(signal['atr'])}\n"
@@ -1048,7 +1035,6 @@ def process_symbol(symbol, state):
     if signal is None:
 
         if mark_inactive(symbol, state):
-
             save_state(state)
 
         log.info(
@@ -1076,7 +1062,6 @@ def process_symbol(symbol, state):
     )
 
     # Prima invia, poi salva lo stato.
-    # In caso di errore Telegram non marca il segnale come inviato.
     send_telegram(message)
 
     mark_active(
@@ -1106,6 +1091,9 @@ def main():
     get_secret("TELEGRAM_CHAT_ID")
 
     state = load_state()
+
+    # Crea subito state.json anche se non ci sono segnali.
+    save_state(state)
 
     total_sent = 0
     total_errors = 0
@@ -1149,7 +1137,6 @@ def main():
         "=================================================="
     )
 
-    # Ciclo interno: controlli distanziati di 60 secondi.
     while (
         time.monotonic() - window_started
         < RUN_WINDOW_SECONDS
@@ -1170,7 +1157,6 @@ def main():
                     symbol,
                     state,
                 ):
-
                     cycle_sent += 1
 
             except requests.RequestException as exc:
@@ -1203,7 +1189,6 @@ def main():
             cycle_errors,
         )
 
-        # Pianificazione del prossimo controllo
         next_scan = max(
             next_scan + SCAN_INTERVAL_SECONDS,
             time.monotonic(),
