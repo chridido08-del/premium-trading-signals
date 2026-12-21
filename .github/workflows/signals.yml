@@ -1,10 +1,10 @@
 
-name: Premium Trading Signals
+name: Premium Trading Signals V5
 
 on:
   schedule:
-    # Avvio automatico ogni 5 minuti
-    - cron: "*/5 * * * 0-5"
+    # Esecuzione automatica ogni 5 minuti, tutti i giorni
+    - cron: "*/5 * * * *"
 
   workflow_dispatch:
 
@@ -12,20 +12,16 @@ permissions:
   contents: read
 
 concurrency:
-  group: premium-signals
+  group: premium-signals-v5
   cancel-in-progress: false
 
 jobs:
   analyze:
-
-    name: Analyze Gold and US Tech 100
-
+    name: V5 Gold and US Tech 100 Intelligence
     runs-on: ubuntu-latest
-
-    timeout-minutes: 6
+    timeout-minutes: 8
 
     steps:
-
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -34,29 +30,42 @@ jobs:
         with:
           python-version: "3.11"
           cache: pip
+          cache-dependency-path: requirements.txt
 
-      - name: Restore signal memory
+      - name: Restore persistent setup memory
         uses: actions/cache/restore@v4
         with:
           path: state.json
-          key: signal-state-${{ github.run_id }}
+          key: premium-v5-state-${{ github.run_id }}
           restore-keys: |
-            signal-state-
+            premium-v5-state-
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run premium signal scanner
+      - name: Validate configuration
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python bot.py
+        run: |
+          test -n "$TELEGRAM_BOT_TOKEN" || (echo "Missing TELEGRAM_BOT_TOKEN" && exit 1)
+          test -n "$TELEGRAM_CHAT_ID" || (echo "Missing TELEGRAM_CHAT_ID" && exit 1)
+          test -f bot.py || (echo "bot.py missing" && exit 1)
+          test -f requirements.txt || (echo "requirements.txt missing" && exit 1)
 
-      - name: Save signal memory
-        if: always()
+      - name: Run V5 market intelligence engine
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          NEWS_RSS_URLS: ${{ vars.NEWS_RSS_URLS }}
+          PYTHONUNBUFFERED: "1"
+        run: python -u bot.py
+
+      - name: Save persistent setup memory
+        if: always() && hashFiles('state.json') != ''
         uses: actions/cache/save@v4
         with:
           path: state.json
-          key: signal-state-${{ github.run_id }}
+          key: premium-v5-state-${{ github.run_id }}
