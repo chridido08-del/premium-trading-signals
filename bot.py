@@ -71,7 +71,8 @@ STATE_FILE = Path("state.json")
 REQUEST_TIMEOUT = 20
 
 # Quality threshold, not a probability of profit.
-MIN_SCORE = 68
+# MODIFIED: lower threshold to detect more valid opportunities.
+MIN_SCORE = 62
 HIGH_QUALITY_SCORE = 82
 
 # GitHub starts a new execution every five minutes.
@@ -102,7 +103,10 @@ TP_R_MULTIPLIERS = [1.5, 2.2, 3.0]
 
 # Lifecycle controls.
 INVALIDATION_BUFFER_ATR = 0.12
-ENTRY_DRIFT_MAX_ATR = 0.75
+
+# MODIFIED: allow a slightly wider entry drift.
+ENTRY_DRIFT_MAX_ATR = 1.00
+
 SCORE_CHANGE_NOTIFICATION = 7
 
 # Relative importance of the analysis groups.
@@ -1100,15 +1104,37 @@ def score_candidate(side, data, candles, structure,
     )
     evidence["ema_distance_atr"] = distance_ema
 
-    # Require at least one meaningful structural/candle trigger.
+    # MODIFIED: accept a directional structure event,
+    # a matching candle pattern, or aligned H1/M15 trend
+    # supported by momentum and a non-extreme RSI.
+    if side == "LONG":
+        directional_structure = (
+            structure["bull_bos"] or
+            structure["bull_choch"] or
+            structure["bull_sweep"]
+        )
+        matching_momentum = (
+            macd_hist > 0 and 42 <= rsi <= 70
+        )
+    else:
+        directional_structure = (
+            structure["bear_bos"] or
+            structure["bear_choch"] or
+            structure["bear_sweep"]
+        )
+        matching_momentum = (
+            macd_hist < 0 and 30 <= rsi <= 58
+        )
+
+    aligned_timeframes = (
+        h1_dir == ("BULLISH" if side == "LONG" else "BEARISH")
+        and m15_dir == ("BULLISH" if side == "LONG" else "BEARISH")
+    )
+
     structural_trigger = (
-        structure["bull_bos"] or
-        structure["bear_bos"] or
-        structure["bull_choch"] or
-        structure["bear_choch"] or
-        structure["bull_sweep"] or
-        structure["bear_sweep"] or
-        bool(patterns)
+        directional_structure
+        or bool(patterns)
+        or (aligned_timeframes and matching_momentum)
     )
 
     return {
@@ -1289,10 +1315,10 @@ def analyze_market(symbol, all_news):
     candidates.sort(key=lambda x: x["score"], reverse=True)
     best = candidates[0]
 
-    # Reject ambiguous opposing directions with similar scores.
+    # MODIFIED: slightly less restrictive conflict filter.
     if len(candidates) > 1:
         if candidates[0]["side"] != candidates[1]["side"]:
-            if candidates[0]["score"] - candidates[1]["score"] < 10:
+            if candidates[0]["score"] - candidates[1]["score"] < 7:
                 return None, {
                     "status": "Conflicting directional evidence",
                     "news": news,
