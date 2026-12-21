@@ -3,8 +3,9 @@ name: Premium Trading Signals
 
 on:
   schedule:
-    # Scansione ogni 5 minuti, domenica-venerdì (UTC)
+    # Avvio automatico ogni 5 minuti
     - cron: "*/5 * * * 0-5"
+
   workflow_dispatch:
 
 permissions:
@@ -16,11 +17,15 @@ concurrency:
 
 jobs:
   analyze:
+
     name: Analyze Gold and US Tech 100
+
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+
+    timeout-minutes: 6
 
     steps:
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -43,7 +48,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run signal scanner
+      - name: Run premium signal scanner
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
