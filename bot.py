@@ -1,16 +1,17 @@
 """
-PREMIUM TRADING SIGNALS V6  -  XAUUSD + USTEC
+PREMIUM TRADING SIGNALS V7  -  XAUUSD + USTEC
 Segnali Telegram per esecuzione MANUALE (nessun ordine automatico).
 
 Trigger: candele M15 chiuse | Contesto: H1, H4, D1 | Gestione posizione: M5
-Setup:   PULLBACK (continuazione), BREAKOUT, SWEEP (presa di liquidità)
+Setup:   PULLBACK, BREAKOUT, SWEEP, MOMENTUM, RANGE (mercato laterale)
+Stato:   report su Telegram a ogni avvio manuale (Run workflow) e ogni 4 ore
 Dati:    biquote.io (prezzi, candele, calendario economico, news)
 
 Uso:
   python bot.py                                  -> una scansione (GitHub Actions)
   python bot.py backtest XAUUSD_M15.csv XAUUSD   -> backtest su CSV M15 esportato da MT5
 
-Variabili: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, MIN_SCORE (opzionale)
+Variabili: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, MIN_SCORE e STATUS_HOURS (opzionali)
 Il punteggio misura la qualità tecnica, NON la probabilità di profitto.
 """
 import html
@@ -32,18 +33,21 @@ ASSETS = {
     "XAUUSD": {"name": "🥇 ORO (XAUUSD)", "news": "gold", "bt_spread": 0.30},
     "USTEC": {"name": "🇺🇸 US TECH 100 (USTEC)", "news": "nasdaq", "bt_spread": 1.5},
 }
-MIN_SCORE = int(os.getenv("MIN_SCORE") or 65)   # più basso = più segnali, meno selettivi
-A_SCORE = 80
-SESSION_UTC = (7, 20)          # nuovi segnali solo tra queste ore UTC
+MIN_SCORE = int(os.getenv("MIN_SCORE") or 58)   # più basso = più segnali, meno selettivi
+A_SCORE = 78
+B_SCORE = 66                  # sotto: segnale C, speculativo
+SESSION_UTC = (6, 21)   # nuovi segnali solo tra queste ore UTC
 NEWS_BLOCK_MIN = 30            # stop ai segnali prima/dopo news USA ad alto impatto
 MIN_STOP_ATR, MAX_STOP_ATR = 1.2, 2.8
 TP_R = (1.0, 2.0, 3.0)         # target in multipli del rischio
-MIN_ROOM_R = 0.8               # spazio minimo fino al prossimo ostacolo importante
-MAX_DRIFT_ATR = 0.6            # scarta il segnale se il prezzo è già scappato
-CATCHUP_BARS = 3               # recupera le candele perse se GitHub parte in ritardo
-MAX_SIGNALS_DAY = 4            # per strumento
-COOLDOWN_MIN = 60              # pausa dopo uno stop, stessa direzione
+MIN_ROOM_R = 0.6   # spazio minimo fino al prossimo ostacolo importante
+MAX_DRIFT_ATR = 0.8   # scarta il segnale se il prezzo è già scappato
+CATCHUP_BARS = 6
+CATCHUP_MIN = 95              # recupera fino a ~90 minuti di ritardo di GitHub
+MAX_SIGNALS_DAY = 6   # per strumento
+COOLDOWN_MIN = 45   # pausa dopo uno stop, stessa direzione
 MAX_TRADE_HOURS = 12
+STATUS_HOURS = float(os.getenv("STATUS_HOURS") or 4)   # 0 = niente report periodico
 
 DATA_URL = "https://biquote.io/api"
 STATE_FILE = Path("state.json")
@@ -57,9 +61,9 @@ MIN_BARS = {"5m": 100, "15m": 120, "1h": 100, "4h": 60, "1d": 60}
 KEYS = {"15m": "m15", "1h": "h1", "4h": "h4", "1d": "d1"}
 
 SESSION = requests.Session()
-SESSION.headers["User-Agent"] = "PremiumTradingSignals/6.0"
+SESSION.headers["User-Agent"] = "PremiumTradingSignals/7.0"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
-log = logging.getLogger("v6")
+log = logging.getLogger("v7")
 
 
 # =================================================================
@@ -175,10 +179,9 @@ def mirror(d):
 
 def trend(d):
     x = d.iloc[-1]
-    slope = x.ema20 - d.ema20.iloc[-4]
-    if x.ema20 > x.ema50 and x.close > x.ema50 and slope > 0:
+    if x.ema20 > x.ema50 and x.close > x.ema50:
         return 1
-    if x.ema20 < x.ema50 and x.close < x.ema50 and slope < 0:
+    if x.ema20 < x.ema50 and x.close < x.ema50:
         return -1
     return 0
 
@@ -272,40 +275,55 @@ def fib_levels(d):
 # =================================================================
 # STRATEGIA (ragiona sempre "da LONG", vedi mirror)
 # =================================================================
+def daily_bias(d1):
+    day = d1.iloc[-1]
+    if day.close > day.ema50 and day.ema20 > day.ema50:
+        return 1
+    if day.close < day.ema50 and day.ema20 < day.ema50:
+        return -1
+    return 0
+
+
 def evaluate(f, entry, spread):
-    """Ritorna (segnale, motivo_scarto). (None, None) = nessun setup."""
+    """Ritorna (segnale, motivo_scarto)."""
     m15, h1, h4, d1 = f["m15"], f["h1"], f["h4"], f["d1"]
     x, prev = m15.iloc[-1], m15.iloc[-2]
     atr = x.atr
-    t_h1, t_h4 = trend(h1), trend(h4)
+    t_h1, t_h4, t_d1 = trend(h1), trend(h4), daily_bias(d1)
+    adx_h1 = h1.adx.iloc[-1]
     day = d1.iloc[-1]
-    t_d1 = (1 if day.close > day.ema50 and day.ema20 > day.ema50 else
-            -1 if day.close < day.ema50 and day.ema20 < day.ema50 else 0)
     prior = m15.iloc[-21:-1]
     rng = max(x.high - x.low, 1e-9)
     green = x.close > x.open
+    with_trend = t_h1 == 1 or (t_h1 == 0 and t_h4 == 1)
+    low4 = m15.low.iloc[-4:].min()
+    rsi_low = m15.rsi.iloc[-4:].min()
+    swept = any(x.low < level < x.close for level in (prior.low.min(), day.low))
 
     # ---- 1. riconoscimento del setup ----
-    swept = any(x.low < level < x.close for level in (prior.low.min(), day.low))
-    if (swept and green and x.close - x.low >= 0.6 * rng
-            and (t_h1 != -1 or h1.adx.iloc[-1] < 20)):
+    if swept and green and x.close - x.low >= 0.6 * rng and (t_h1 != -1 or adx_h1 < 20):
         setup, stop_ref = "SWEEP", x.low - 0.2 * atr
-    elif (x.close > prior.high.max() and x.close - x.open >= 0.55 * rng
-          and rng >= 0.8 * atr and (t_h1 == 1 or (t_h1 == 0 and t_h4 == 1))
-          and not x.vol_ratio < 1.1):
-        setup, stop_ref = "BREAKOUT", m15.low.iloc[-4:].min() - 0.25 * atr
-    elif (t_h1 == 1 and green and x.close > x.ema9 and x.close > prev.close
-          and prev.low <= prev.ema9
-          and (m15.low.iloc[-5:] <= m15.ema20.iloc[-5:]).any()
-          and x.close > x.ema50 - 0.3 * atr):
+    elif (with_trend and green and x.close > prior.high.max() and x.close - x.open >= 0.5 * rng
+          and rng >= 0.7 * atr and not x.vol_ratio < 0.9):
+        setup, stop_ref = "BREAKOUT", low4 - 0.25 * atr
+    elif (with_trend and green and x.close > x.ema9 and x.close > prev.close
+          and prev.low <= prev.ema9 + 0.1 * atr
+          and (m15.low.iloc[-5:] <= m15.ema20.iloc[-5:] + 0.2 * atr).any()
+          and x.close > x.ema50 - 0.5 * atr):
         setup, stop_ref = "PULLBACK", m15.low.iloc[-6:].min() - 0.25 * atr
+    elif (with_trend and green and x.close > x.ema9 and x.ema9 > x.ema20
+          and m15.ema9.iloc[-4] <= m15.ema20.iloc[-4] and x.macd_hist > max(prev.macd_hist, 0)):
+        setup, stop_ref = "MOMENTUM", m15.low.iloc[-8:].min() - 0.25 * atr
+    elif (t_h1 == 0 and adx_h1 < 22 and green and x.close > prev.close
+          and x.close - x.low >= 0.5 * rng and low4 <= prior.low.min() + 0.5 * atr and rsi_low < 38):
+        setup, stop_ref = "RANGE", low4 - 0.25 * atr
     else:
-        return None, None
+        return None, "nessun setup"
 
     # ---- 2. veti: evitano gli ingressi peggiori ----
-    if x.close - x.ema20 > 2.2 * atr:
+    if x.close - x.ema20 > 2.5 * atr:
         return None, "prezzo troppo esteso"
-    if x.rsi > 74:
+    if x.rsi > 76:
         return None, "RSI in eccesso"
     if rng > 3 * atr:
         return None, "candela anomala (spike)"
@@ -315,7 +333,7 @@ def evaluate(f, entry, spread):
     if risk > MAX_STOP_ATR * atr:
         return None, "stop troppo largo"
     risk = max(risk, MIN_STOP_ATR * atr)          # stop mai dentro il rumore
-    if spread > 0.15 * risk:
+    if spread > 0.2 * risk:
         return None, "spread troppo alto"
 
     pivot = (day.high + day.low + day.close) / 3
@@ -329,7 +347,7 @@ def evaluate(f, entry, spread):
     # ---- 3. punteggio di qualità ----
     score = {1: 25, 0: 10, -1: 0}[t_h1] + {1: 15, 0: 6, -1: 0}[t_h4]
     score += {1: 10, 0: 5, -1: 0}[t_d1]
-    score += {"PULLBACK": 15, "SWEEP": 14, "BREAKOUT": 12}[setup]
+    score += {"PULLBACK": 15, "SWEEP": 14, "BREAKOUT": 12, "MOMENTUM": 12, "RANGE": 18}[setup]
     reasons = [f"setup {setup.lower()} su M15"]
 
     def add(condition, points, text):
@@ -355,11 +373,12 @@ def evaluate(f, entry, spread):
     add(any(abs(low_zone - lv) <= 0.3 * atr for lv in levels), 4,
         "rimbalzo su livello (Fibonacci/POC/pivot)")
     add(good_div, 8, "divergenza RSI a favore")
+    add(setup == "RANGE" and rsi_low < 32, 8, "RSI all'estremo del range")
     if bad_div:
         score -= 10
     score = int(max(0, min(100, score)))
     if score < MIN_SCORE:
-        return None, "punteggio sotto soglia"
+        return None, f"punteggio {score} su {MIN_SCORE} richiesti"
 
     return {"setup": setup, "score": score, "entry": entry, "risk": risk,
             "stop": entry - risk, "tps": [entry + risk * r for r in TP_R],
@@ -379,15 +398,16 @@ def frames_at(data, t):
 
 
 def find_signal(data, mirrored, t, bid, ask):
-    best, rejected = None, []
+    best, reasons = None, {}
     for side, source in ((1, data), (-1, mirrored)):
         frames = frames_at(source, t)
         if frames is None:
+            reasons[side] = "storico insufficiente"
             continue
         entry = ask if side == 1 else -bid
         sig, why = evaluate(frames, entry, ask - bid)
         if why:
-            rejected.append(why)
+            reasons[side] = why
         if sig and (best is None or sig["score"] > best["score"]):
             for k in ("entry", "stop", "atr", "risk", "barrier"):
                 if sig[k] is not None:
@@ -396,7 +416,7 @@ def find_signal(data, mirrored, t, bid, ask):
             sig["trends"] = tuple(v * side for v in sig["trends"])
             sig["side"] = side
             best = sig
-    return best, rejected
+    return best, reasons
 
 
 def time_block(t):
@@ -493,7 +513,8 @@ def signal_message(symbol, sig, data, events, now):
     profile = volume_profile(m15)
     vw = vwap(m15)
     t1, t4, td = sig["trends"]
-    grade = "A" if sig["score"] >= A_SCORE else "B"
+    grade = "A" if sig["score"] >= A_SCORE else "B" if sig["score"] >= B_SCORE else "C"
+    warning = "⚠️ Voto C, speculativo: rischia la metà del solito\n" if grade == "C" else ""
 
     if events is None:
         news = "⚠️ Calendario non disponibile: controlla le news a mano"
@@ -511,7 +532,7 @@ def signal_message(symbol, sig, data, events, now):
     return (
         f"<b>📡 {ASSETS[symbol]['name']}</b>\n"
         f"{'🟢 <b>BUY</b>' if side == 1 else '🔴 <b>SELL</b>'} | {sig['setup']} | "
-        f"Qualità {grade} ({sig['score']}/100)\n\n"
+        f"Qualità {grade} ({sig['score']}/100)\n{warning}\n"
         f"📍 Entry a mercato: <code>{fmt(sig['entry'])}</code>\n"
         f"🛑 SL: <code>{fmt(sig['stop'])}</code>\n"
         f"🎯 TP1: <code>{fmt(sig['tps'][0])}</code> → chiudi 1/3, SL a pareggio\n"
@@ -551,7 +572,7 @@ def load_state():
         state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
     except (FileNotFoundError, json.JSONDecodeError):
         state = {}
-    for key, default in (("trades", []), ("last_bar", {}), ("rejects", {}), ("alerts", {})):
+    for key, default in (("trades", []), ("last_bar", {}), ("rejects", {}), ("alerts", {}), ("runs", [])):
         state.setdefault(key, default)
     return state
 
@@ -563,7 +584,22 @@ def save_state(state):
     tmp.replace(STATE_FILE)
 
 
-def process(symbol, state, events, now):
+def diagnosis(symbol, data, mirrored, q):
+    """Fotografia del mercato: spiega perché c'è o non c'è un segnale adesso."""
+    m15, h1 = data["m15"], data["h1"]
+    x, prior = m15.iloc[-1], m15.iloc[-21:-1]
+    _, reasons = find_signal(data, mirrored, m15.time.iloc[-1] + DELTA["15m"], q["bid"], q["ask"])
+    arrow = {1: "↑", 0: "↔", -1: "↓"}
+    return (f"<b>{ASSETS[symbol]['name']}</b>\n"
+            f"Prezzo {fmt(q['mid'])} | spread {fmt(q['spread'])}\n"
+            f"Trend H1 {arrow[trend(h1)]} H4 {arrow[trend(data['h4'])]} D1 {arrow[daily_bias(data['d1'])]}"
+            f" | RSI {x.rsi:.0f} | ADX H1 {h1.adx.iloc[-1]:.0f}\n"
+            f"BUY: {reasons.get(1, 'setup presente')}\n"
+            f"SELL: {reasons.get(-1, 'setup presente')}\n"
+            f"Da osservare: sopra {fmt(prior.high.max())} | sotto {fmt(prior.low.min())} | EMA20 {fmt(x.ema20)}")
+
+
+def process(symbol, state, events, now, report):
     data = {key: add_indicators(get_bars(symbol, tf)) for tf, key in KEYS.items()}
     m5, m15 = get_bars(symbol, "5m"), data["m15"]
     open_trades = [t for t in state["trades"] if t["symbol"] == symbol and not t["closed"]]
@@ -573,10 +609,14 @@ def process(symbol, state, events, now):
         for event in update_trade(tr, m5):
             send(trade_message(tr, event))
 
-    if now - (m15.time.iloc[-1] + DELTA["15m"]) > pd.Timedelta(minutes=40):
-        log.info("%s: mercato chiuso o dati fermi", symbol)
+    age = now - (m15.time.iloc[-1] + DELTA["15m"])
+    if age > pd.Timedelta(minutes=40):
+        report.append(f"<b>{ASSETS[symbol]['name']}</b>: mercato chiuso o dati fermi "
+                      f"da {age.total_seconds() / 60:.0f} minuti")
         return
     q = get_quote(symbol)
+    mirrored = {k: mirror(v) for k, v in data.items()}
+    report.append(diagnosis(symbol, data, mirrored, q))
 
     near_news = [e for e in (events or [])
                  if abs((e[0] - now).total_seconds()) <= NEWS_BLOCK_MIN * 60]
@@ -593,25 +633,27 @@ def process(symbol, state, events, now):
 
     # 2) cerca nuovi segnali sulle candele M15 non ancora analizzate
     last = state["last_bar"].get(symbol)
-    new = m15[m15.time > pd.Timestamp(last)] if last else m15.tail(1)
+    new = m15[m15.time > pd.Timestamp(last)] if last else m15.tail(CATCHUP_BARS)
     if new.empty:
         return
     newest = m15.time.iloc[-1].isoformat()
     block = time_block(now) or ("news importante" if near_news else None)
     if block:
         log.info("%s: nessun nuovo segnale (%s)", symbol, block)
+        report[-1] += f"\nNuovi segnali in pausa: {block}"
         state["last_bar"][symbol] = newest
         return
 
-    mirrored = {k: mirror(v) for k, v in data.items()}
     for bar_time in reversed(new.time.tail(CATCHUP_BARS).tolist()):
         close_time = bar_time + DELTA["15m"]
-        if time_block(close_time) or now - close_time > pd.Timedelta(minutes=45):
+        if time_block(close_time) or now - close_time > pd.Timedelta(minutes=CATCHUP_MIN):
             continue
-        sig, rejected = find_signal(data, mirrored, close_time, q["bid"], q["ask"])
-        for why in rejected:
-            state["rejects"][why] = state["rejects"].get(why, 0) + 1
-            log.info("%s scartato: %s", symbol, why)
+        sig, reasons = find_signal(data, mirrored, close_time, q["bid"], q["ask"])
+        for why in reasons.values():
+            if why != "nessun setup":
+                key = "punteggio sotto soglia" if why.startswith("punteggio") else why
+                state["rejects"][key] = state["rejects"].get(key, 0) + 1
+                log.info("%s scartato: %s", symbol, why)
         if not sig:
             continue
 
@@ -633,6 +675,7 @@ def process(symbol, state, events, now):
                         f"⚠️ {symbol}: nuovo setup nella direzione OPPOSTA "
                         f"({sig['score']}/100). Valuta di chiudere o ridurre.")
             log.info("%s: segnale non inviato (%s)", symbol, why)
+            report[-1] += f"\nSegnale trattenuto: {why}"
             break
 
         view = frames_at(data, close_time)
@@ -644,6 +687,18 @@ def process(symbol, state, events, now):
     else:
         log.info("%s: nessun segnale", symbol)
     state["last_bar"][symbol] = newest
+
+
+def run_health(state, now):
+    """Controlla se GitHub sta davvero eseguendo il bot con regolarità."""
+    recent = [t for t in map(pd.Timestamp, state["runs"]) if now - t <= pd.Timedelta(hours=3)]
+    if len(recent) < 2:
+        return f"Esecuzioni nelle ultime 3 ore: {len(recent)}"
+    gap = max(b - a for a, b in zip(recent, recent[1:])).total_seconds() / 60
+    text = f"Esecuzioni nelle ultime 3 ore: {len(recent)} | pausa più lunga {gap:.0f} min"
+    if gap > 30:
+        text += "\n⚠️ Pause lunghe tra le esecuzioni: alcune occasioni possono andare perse"
+    return text
 
 
 def stats(trades):
@@ -675,24 +730,39 @@ def run_live():
             raise SystemExit(f"Manca la variabile {name}")
     now = pd.Timestamp.now(tz="UTC")
     state = load_state()
-    if not state.get("started") and send(
-            "✅ <b>Bot V6 attivo</b> (XAUUSD + USTEC).\n"
+    if not state.get("started_v7") and send(
+            "✅ <b>Bot V7 attivo</b> (XAUUSD + USTEC).\n"
             "Questo messaggio deve arrivare UNA sola volta: se si ripete, "
             "il workflow non sta salvando state.json."):
-        state["started"] = now.isoformat()
+        state["started_v7"] = now.isoformat()
 
+    state["runs"] = (state["runs"] + [now.isoformat()])[-100:]
     events = get_events(now)
+    report = []
     for symbol in ASSETS:
         try:
-            process(symbol, state, events, now)
+            process(symbol, state, events, now, report)
         except Exception as exc:
             log.exception("%s: errore", symbol)
+            report.append(f"<b>{symbol}</b>: ⚠️ errore: {html.escape(str(exc)[:200])}")
             # niente più errori silenziosi: avviso una volta al giorno
             today = now.date().isoformat()
             if not time_block(now) and state["alerts"].get(symbol) != today:
                 if send(f"⚠️ Non riesco ad analizzare {symbol}: {html.escape(str(exc)[:200])}"):
                     state["alerts"][symbol] = today
         save_state(state)
+
+    # report di stato: sempre con "Run workflow", altrimenti ogni STATUS_HOURS in orario
+    manual = os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch"
+    last = state.get("status_at")
+    due = (STATUS_HOURS > 0 and not time_block(now)
+           and (not last or now - pd.Timestamp(last) >= pd.Timedelta(hours=STATUS_HOURS)))
+    if (manual or due) and report:
+        session = "in pausa (" + time_block(now) + ")" if time_block(now) else "attivi"
+        head = (f"<b>🔎 Stato del bot V7</b> - {now.astimezone(ROME):%d/%m %H:%M}\n"
+                f"Nuovi segnali: {session}\n{run_health(state, now)}")
+        if send("\n\n".join([head] + report)):
+            state["status_at"] = now.isoformat()
     daily_report(state, now)
     save_state(state)
 
@@ -754,8 +824,10 @@ def backtest(path, symbol):
     print(f"\n{symbol}: {days} giorni testati, {len(trades)} segnali "
           f"({len(trades) / max(days, 1):.2f} al giorno)")
     print("Totale  :", stats(trades))
-    for setup in ("PULLBACK", "BREAKOUT", "SWEEP"):
+    for setup in ("PULLBACK", "BREAKOUT", "SWEEP", "MOMENTUM", "RANGE"):
         print(f"{setup:8}:", stats([t for t in trades if t["setup"] == setup]))
+    for grade, low, high in (("A", A_SCORE, 101), ("B", B_SCORE, A_SCORE), ("C", 0, B_SCORE)):
+        print(f"Voto {grade}  :", stats([t for t in trades if low <= t["score"] < high]))
 
 
 if __name__ == "__main__":
