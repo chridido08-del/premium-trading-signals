@@ -8,7 +8,8 @@ Stati: IN FORMAZIONE -> CONFERMATO -> PRONTO -> INVALIDATO / SCADUTO
 Dati: biquote.io
 
 Uso:
-  python bot.py
+  python bot.py                (una scansione, per GitHub Actions)
+  python bot.py loop           (continuo ogni 5 minuti, per PC o VPS)
   python bot.py backtest XAUUSD_M15.csv XAUUSD
 
 Variabili:
@@ -2671,7 +2672,12 @@ def diagnosis(item, state, now, force_full):
 
 def send_periodic(state, report, updates, events, now):
 
-    manual = os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch"
+    # Il riepilogo forzato vale solo per "Run workflow" premuto a mano,
+    # non per le esecuzioni lanciate dal timer (ORIGINE=timer)
+    manual = (
+        os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch"
+        and os.getenv("ORIGINE") != "timer"
+    )
     block = time_block(now)
 
     due = (
@@ -3302,6 +3308,22 @@ def run_live():
     save_state(state)
 
 
+def run_loop():
+    """Per PC o VPS sempre accesi: una scansione ogni 5 minuti."""
+
+    log.info("Modalità continua ogni 5 minuti (Ctrl+C per fermare)")
+
+    while True:
+
+        try:
+            run_live()
+        except Exception:
+            log.exception("scansione fallita, riprovo al prossimo giro")
+
+        # Allineato a :00, :05, :10... con 15 secondi per chiudere le candele
+        time.sleep(300 - time.time() % 300 + 15)
+
+
 # =================================================================
 # BACKTEST
 # =================================================================
@@ -3574,6 +3596,10 @@ if __name__ == "__main__":
             sys.argv[2],
             sys.argv[3].upper()
         )
+
+    elif sys.argv[1:] == ["loop"]:
+
+        run_loop()
 
     else:
 
